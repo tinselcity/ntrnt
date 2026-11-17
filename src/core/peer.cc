@@ -199,7 +199,10 @@ peer::peer(peer_from_t a_from, session& a_session, peer_mgr& a_peer_mgr,
       m_geoip2_country("__na__"),
       m_geoip2_city("__na__"),
       m_geoip2_lat(0.0),
-      m_geoip2_lon(0.0) {
+      m_geoip2_lon(0.0),
+      m_connect_fail_count(0),
+      m_next_connect_s(0),
+      m_last_keepalive_s(0) {
   m_host = sas_to_str(a_sas);
   btp_create_handshake();
 }
@@ -569,12 +572,40 @@ void peer::pr_utp_on_read(const uint8_t* a_buf, size_t a_len) {
   l_s = utp_read(a_buf, a_len);
   if (l_s != NTRNT_STATUS_OK) {
     TRC_ERROR("performing utp_read");
+    shutdown(ERROR_CONNECT);
+    return;
   }
   // -------------------------------------------------
-  // test setting read drained
+  // data consumed from in_q -let utp reopen the
+  // receive window (get_read_buffer_size is in_q size)
   // -------------------------------------------------
-  if (!m_in_q.read_avail()) {
+  if (m_utp_conn) {
     utp_read_drained(m_utp_conn);
+  }
+}
+//! ----------------------------------------------------------------------------
+//! \details: write queued output to utp until its send window is full
+//! \return:  NA
+//! \param:   NA
+//! ----------------------------------------------------------------------------
+void peer::flush_out_q(void) {
+  if (!m_utp_conn) {
+    return;
+  }
+  while (m_out_q.read_avail()) {
+    int32_t l_try_write = m_out_q.b_read_avail();
+    if (l_try_write <= 0) {
+      break;
+    }
+    ssize_t l_s;
+    l_s = utp_write(m_utp_conn, m_out_q.b_read_ptr(), l_try_write);
+    // window full / not connected (0) or bad socket (-1)
+    if (l_s <= 0) {
+      break;
+    }
+    m_stat_bytes_sent += l_s;
+    m_out_q.b_read_incr(l_s);
+    m_out_q.shrink();
   }
 }
 //! ----------------------------------------------------------------------------
@@ -659,28 +690,7 @@ void peer::pr_utp_on_state_change(int a_state) {
     // UTP_STATE_WRITABLE
     // -------------------------------------------------
     case UTP_STATE_WRITABLE: {
-      // -----------------------------------------
-      // write until EAGAIN
-      // -----------------------------------------
-      while (m_out_q.read_avail()) {
-        ssize_t l_s;
-        int32_t l_try_write = m_out_q.b_read_avail();
-        l_s = utp_write(m_utp_conn, m_out_q.b_read_ptr(), l_try_write);
-        // ---------------------------------
-        // socket no longer writable
-        // ---------------------------------
-        if (l_s == 0) {
-          break;
-        }
-        // ---------------------------------
-        // shrink q  by read
-        // ---------------------------------
-        else if (l_s > 0) {
-          m_stat_bytes_sent += l_s;
-          m_out_q.b_read_incr(l_s);
-          m_out_q.shrink();
-        }
-      }
+      flush_out_q();
       break;
     }
     // -------------------------------------------------
@@ -867,7 +877,27 @@ void peer::shutdown(error_t a_reason) {
     return;
   }
   m_error = a_reason;
+  // -------------------------------------------------
+  // reconnect backoff: exponential for peers that never
+  // completed a handshake (unreachable / no utp), flat
+  // base delay for peers that were connected
+  // -------------------------------------------------
+  uint64_t l_backoff = NTRNT_SESSION_PEER_RECONNECT_BACKOFF_S;
+  if (m_state != STATE_CONNECTED) {
+    if (m_connect_fail_count < 16) {
+      ++m_connect_fail_count;
+    }
+    l_backoff <<= (m_connect_fail_count - 1);
+    if (l_backoff > NTRNT_SESSION_PEER_RECONNECT_BACKOFF_MAX_S) {
+      l_backoff = NTRNT_SESSION_PEER_RECONNECT_BACKOFF_MAX_S;
+    }
+  } else {
+    m_connect_fail_count = 0;
+  }
+  m_next_connect_s = get_time_s() + l_backoff;
   reset();
+  // reuse the freed slot promptly (deferred -see request_fill)
+  m_peer_mgr.request_fill();
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -1474,7 +1504,13 @@ int32_t peer::btp_read_cmd(void) {
 int32_t peer::btp_send_keepalive(void) {
   // -------------------------------------------------
   // keep-alive: <len=0000>
+  // -rate limited (called every request tick)
   // -------------------------------------------------
+  uint64_t l_now_s = get_time_s();
+  if (l_now_s < (m_last_keepalive_s + NTRNT_SESSION_PEER_KEEPALIVE_S)) {
+    return NTRNT_STATUS_OK;
+  }
+  m_last_keepalive_s = l_now_s;
   m_out_q.write_n32(0);
   return NTRNT_STATUS_OK;
 }

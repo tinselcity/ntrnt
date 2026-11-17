@@ -89,6 +89,9 @@ class pickr {
   // -------------------------------------------------
   // housekeeping
   // -------------------------------------------------
+  // drop all outstanding block requests (teardown) -O(n) once, vs
+  // rm_ctx which scans the whole map per peer
+  void clear_block_rqsts(void) { m_block_rqst_map.clear(); }
   int32_t rm_ctx(void* a_ctx, block_rqst_vec_t& ao_vec);
   int32_t rm_expired(block_rqst_vec_t& ao_vec);
   // -------------------------------------------------

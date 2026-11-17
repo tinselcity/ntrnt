@@ -398,20 +398,31 @@ int32_t stub::calc_sha1(id_t& ao_sha1, size_t a_off, size_t a_len) {
     // -----------------------------------------
     // sha1 update
     // -----------------------------------------
-#define _SHA1_BUF_SIZE_PER 256
-    uint8_t l_buf[_SHA1_BUF_SIZE_PER];
+#define _SHA1_BUF_SIZE_PER (64 * 1024)
+    static uint8_t s_buf[_SHA1_BUF_SIZE_PER];
     size_t l_left = l_f_write;
     while (l_left) {
-      size_t l_rd = l_left > sizeof(l_buf) ? sizeof(l_buf) : l_left;
+      size_t l_rd = l_left > sizeof(s_buf) ? sizeof(s_buf) : l_left;
       ssize_t l_rs;
       errno = 0;
-      l_rs = ::read(i_f->m_fd, l_buf, l_rd);
+      l_rs = ::read(i_f->m_fd, s_buf, l_rd);
       if (l_rs == -1) {
-        TRC_ERROR("performing write. read: %s", strerror(errno));
+        if (errno == EINTR) {
+          continue;
+        }
+        TRC_ERROR("performing read. Reason: %s", strerror(errno));
         return NTRNT_STATUS_ERROR;
       }
-      l_sha1.update(l_buf, l_rd);
-      l_left -= l_rd;
+      // -----------------------------------
+      // EOF before end of piece -file is
+      // short (eg new/sparse download) so
+      // piece can't be complete
+      // -----------------------------------
+      if (l_rs == 0) {
+        return NTRNT_STATUS_ERROR;
+      }
+      l_sha1.update(s_buf, (size_t)l_rs);
+      l_left -= (size_t)l_rs;
     }
     // -----------------------------------------
     // counters

@@ -241,6 +241,23 @@ static int32_t _pm_utp_check_timeouts(void* a_data) {
   return NTRNT_STATUS_OK;
 }
 //! ----------------------------------------------------------------------------
+//! \details: timer trampolines for slot filling
+//! \return:  NTRNT_STATUS_OK
+//! \param:   a_data: peer_mgr
+//! ----------------------------------------------------------------------------
+static int32_t _pm_fill_once(void* a_data) {
+  if (!a_data) {
+    return NTRNT_STATUS_ERROR;
+  }
+  return static_cast<peer_mgr*>(a_data)->pm_fill_once();
+}
+static int32_t _pm_fill_periodic(void* a_data) {
+  if (!a_data) {
+    return NTRNT_STATUS_ERROR;
+  }
+  return static_cast<peer_mgr*>(a_data)->pm_fill_periodic();
+}
+//! ----------------------------------------------------------------------------
 //! \details: TODO
 //! \return:  TODO
 //! \param:   TODO
@@ -258,8 +275,13 @@ peer_mgr::peer_mgr(session& a_session)
       m_peer_active_vec_v4(),
       m_peer_active_vec_v6(),
       m_cfg_max_conn(20),
+      m_cfg_max_half_open(NTRNT_SESSION_MAX_HALF_OPEN),
       m_no_accept(false),
       m_peer_vec_idx(0),
+      m_fill_pending(false),
+      m_tearing_down(false),
+      m_stat_num_connected(0),
+      m_stat_num_half_open(0),
       m_ctx_peer_map() {
   pthread_mutex_init(&m_mutex, NULL);
 }
@@ -269,24 +291,58 @@ peer_mgr::peer_mgr(session& a_session)
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 peer_mgr::~peer_mgr(void) {
+  teardown();
+  pthread_mutex_destroy(&m_mutex);
+}
+//! ----------------------------------------------------------------------------
+//! \details: destroy utp context and all peers.  Must run while the session's
+//!           other members (pickr, event loop, sockets) are still alive:
+//!           utp_destroy can fire callbacks into peers, and ~peer calls into
+//!           the session's pickr.  Called first thing from ~session (session
+//!           members are destroyed in reverse declaration order, so m_pickr
+//!           would otherwise be gone before m_peer_mgr).  Idempotent.
+//! \return:  NA
+//! \param:   NA
+//! ----------------------------------------------------------------------------
+void peer_mgr::teardown(void) {
   // -------------------------------------------------
-  // utp ctx
+  // run once: the second call (from ~peer_mgr) happens
+  // after other session members (eg pickr) are gone
+  // -------------------------------------------------
+  if (m_tearing_down) {
+    return;
+  }
+  m_tearing_down = true;
+  // -------------------------------------------------
+  // utp ctx -before peers (callbacks use peer userdata)
   // -------------------------------------------------
   if (m_utp_ctx) {
     utp_destroy(m_utp_ctx);
     m_utp_ctx = nullptr;
   }
   // -------------------------------------------------
-  // peer_map
+  // peers
+  // -drop outstanding block requests in one pass first:
+  //  ~peer calls pickr::rm_ctx, which scans the whole
+  //  request map per peer (seconds w/ 1000s of peers)
   // -------------------------------------------------
+  m_session.get_pickr().clear_block_rqsts();
+  pthread_mutex_lock(&m_mutex);
   for (auto&& i_p : m_peer_vec) {
-    peer* l_p = i_p;
-    if (l_p) {
-      delete l_p;
-      l_p = nullptr;
+    if (i_p) {
+      delete i_p;
+      i_p = nullptr;
     }
   }
-  pthread_mutex_destroy(&m_mutex);
+  m_peer_vec.clear();
+  m_peer_vec_v4.clear();
+  m_peer_vec_v6.clear();
+  m_peer_map.clear();
+  m_peer_connected_vec.clear();
+  m_peer_active_vec_v4.clear();
+  m_peer_active_vec_v6.clear();
+  m_ctx_peer_map.clear();
+  pthread_mutex_unlock(&m_mutex);
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -348,6 +404,9 @@ int32_t peer_mgr::init(void) {
                             _pm_utp_check_timeouts, (void*)this, &l_timer);
   UNUSED(l_s);
   UNUSED(l_timer);
+  l_s = m_session.add_timer((uint32_t)(NTRNT_SESSION_T_FILL_PEERS_MS),
+                            _pm_fill_periodic, (void*)this, &l_timer);
+  UNUSED(l_s);
   // -------------------------------------------------
   // done
   // -------------------------------------------------
@@ -498,39 +557,71 @@ int32_t peer_mgr::connect_peers(void) {
   }
   pthread_mutex_unlock(&m_mutex);
   // -------------------------------------------------
-  // check num connected
+  // start new connections into any free slots
   // -------------------------------------------------
   UNUSED(l_inflight);
-  uint32_t l_st_connected = 0;
-  l_st_connected += l_states[peer::STATE_CONNECTED];
-  if (l_st_connected >= m_cfg_max_conn) {
-    return NTRNT_STATUS_OK;
-  }
+  UNUSED(l_active);
+  return fill_slots();
+}
+//! ----------------------------------------------------------------------------
+//! \details: start outbound connection attempts into free slots.
+//!           connected peers are capped by m_cfg_max_conn and in-progress
+//!           attempts separately by m_cfg_max_half_open, so slow/dead dials
+//!           can't hold connected slots.  Cheap enough to run frequently:
+//!           counts from the active vectors (not the full peer list).
+//! \return:  NTRNT_STATUS_OK
+//! \param:   NA
+//! ----------------------------------------------------------------------------
+int32_t peer_mgr::fill_slots(void) {
   // -------------------------------------------------
-  // TODO
+  // count connected / in-progress from active vecs
+  // (rebuilt each connect_peers tick, appended to on
+  // connect + accept in between)
   // -------------------------------------------------
-  // try connect to up to N peers per period from
-  // list of potential peers
-  // -------------------------------------------------
-  if (l_active >= m_cfg_max_conn) {
-    return NTRNT_STATUS_OK;
-  }
-  size_t l_num = m_cfg_max_conn - l_active;
-  typedef std::vector<peer*> _peer_vector_t;
-  _peer_vector_t l_pv;
-  pthread_mutex_lock(&m_mutex);
-  for (size_t i_pc = 0; (i_pc < m_peer_vec.size()) && (l_pv.size() <= l_num);
-       ++i_pc) {
-    peer* i_p = m_peer_vec[m_peer_vec_idx];
-    if (!i_p) {
-      continue;
+  size_t l_connected = 0;
+  size_t l_half_open = 0;
+  for (peer_vec_t* i_v : {&m_peer_active_vec_v4, &m_peer_active_vec_v6}) {
+    for (auto&& i_p : *i_v) {
+      if (!i_p) {
+        continue;
+      }
+      peer::state_t l_ps = i_p->get_state();
+      if (l_ps == peer::STATE_NONE) {
+        continue;
+      }
+      if (l_ps == peer::STATE_CONNECTED) {
+        ++l_connected;
+      } else {
+        ++l_half_open;
+      }
     }
-    // -----------------------------------------
-    // increment next idx
-    // -----------------------------------------
-    ++m_peer_vec_idx;
+  }
+  m_stat_num_connected = l_connected;
+  m_stat_num_half_open = l_half_open;
+  if ((l_connected >= m_cfg_max_conn) || (l_half_open >= m_cfg_max_half_open)) {
+    return NTRNT_STATUS_OK;
+  }
+  // -------------------------------------------------
+  // free slots: bounded by both remaining connected
+  // capacity and remaining half-open capacity
+  // -------------------------------------------------
+  size_t l_num = m_cfg_max_conn - l_connected;
+  size_t l_ho_free = m_cfg_max_half_open - l_half_open;
+  if (l_ho_free < l_num) {
+    l_num = l_ho_free;
+  }
+  uint64_t l_now_s = get_time_s();
+  peer_vec_t l_pv;
+  pthread_mutex_lock(&m_mutex);
+  for (size_t i_pc = 0; (i_pc < m_peer_vec.size()) && (l_pv.size() < l_num);
+       ++i_pc) {
     if (m_peer_vec_idx >= m_peer_vec.size()) {
       m_peer_vec_idx = 0;
+    }
+    peer* i_p = m_peer_vec[m_peer_vec_idx];
+    ++m_peer_vec_idx;
+    if (!i_p) {
+      continue;
     }
     // -----------------------------------------
     // check for self
@@ -541,21 +632,26 @@ int32_t peer_mgr::connect_peers(void) {
       continue;
     }
     // -----------------------------------------
-    // if state none add to candidate
+    // only idle peers
     // -----------------------------------------
-    peer::state_t l_st = i_p->get_state();
-    if (l_st == peer::STATE_NONE) {
-      l_pv.push_back(i_p);
+    if (i_p->get_state() != peer::STATE_NONE) {
+      continue;
     }
+    // -----------------------------------------
+    // skip peers in reconnect backoff
+    // (unreachable / non-utp peers otherwise
+    // keep eating connection slots)
+    // -----------------------------------------
+    if (l_now_s < i_p->get_next_connect_s()) {
+      continue;
+    }
+    l_pv.push_back(i_p);
   }
   pthread_mutex_unlock(&m_mutex);
   // -------------------------------------------------
   // start connections
   // -------------------------------------------------
   for (auto&& i_p : l_pv) {
-    if (!i_p) {
-      continue;
-    }
     // -----------------------------------------
     // push into active
     // -----------------------------------------
@@ -576,6 +672,49 @@ int32_t peer_mgr::connect_peers(void) {
       i_p->shutdown(peer::ERROR_CONNECT);
     }
   }
+  return NTRNT_STATUS_OK;
+}
+//! ----------------------------------------------------------------------------
+//! \details: ask for a slot fill on the next event loop pass (eg after a peer
+//!           drops).  Deferred via a 0ms timer rather than run inline, since
+//!           shutdown can happen while iterating the active vectors.
+//! \return:  NA
+//! \param:   NA
+//! ----------------------------------------------------------------------------
+void peer_mgr::request_fill(void) {
+  if (m_fill_pending || !m_is_initd || m_tearing_down) {
+    return;
+  }
+  void* l_timer = NULL;
+  int32_t l_s;
+  l_s = m_session.add_timer(0, _pm_fill_once, (void*)this, &l_timer);
+  if (l_s == NTRNT_STATUS_OK) {
+    m_fill_pending = true;
+  }
+}
+//! ----------------------------------------------------------------------------
+//! \details: deferred slot fill (see request_fill)
+//! \return:  NTRNT_STATUS_OK
+//! \param:   NA
+//! ----------------------------------------------------------------------------
+int32_t peer_mgr::pm_fill_once(void) {
+  m_fill_pending = false;
+  return fill_slots();
+}
+//! ----------------------------------------------------------------------------
+//! \details: periodic slot fill -picks up freed half-open slots (dial
+//!           completed/timed out) between connect_peers ticks
+//! \return:  NTRNT_STATUS_OK
+//! \param:   NA
+//! ----------------------------------------------------------------------------
+int32_t peer_mgr::pm_fill_periodic(void) {
+  int32_t l_s;
+  l_s = fill_slots();
+  UNUSED(l_s);
+  void* l_timer = NULL;
+  l_s = m_session.add_timer((uint32_t)(NTRNT_SESSION_T_FILL_PEERS_MS),
+                            _pm_fill_periodic, (void*)this, &l_timer);
+  UNUSED(l_s);
   return NTRNT_STATUS_OK;
 }
 //! ----------------------------------------------------------------------------
@@ -713,7 +852,7 @@ int32_t peer_mgr::validate_address(const sockaddr_storage& a_sas) {
     const std::string& l_addr = sas_to_str(a_sas);
     if (*l_self == l_addr) {
       TRC_WARN("dropping peer appears to be self: %s", l_addr.c_str());
-      return NTRNT_STATUS_OK;
+      return NTRNT_STATUS_ERROR;
     }
   }
   return NTRNT_STATUS_OK;
@@ -837,6 +976,11 @@ int32_t peer_mgr::pm_utp_on_accept(utp_socket* a_utp_conn)
     return NTRNT_STATUS_OK;
   }
   l_peer->set_state(peer::STATE_PHE_SETUP);
+  if (l_psas.ss_family == AF_INET) {
+    m_peer_active_vec_v4.push_back(l_peer);
+  } else if (l_psas.ss_family == AF_INET6) {
+    m_peer_active_vec_v6.push_back(l_peer);
+  }
   // -------------------------------------------------
   // geoip
   // -------------------------------------------------
@@ -939,55 +1083,7 @@ int32_t peer_mgr::dequeue_out(void) {
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 int32_t peer_mgr::dequeue_out_v4(void) {
-  // -------------------------------------------------
-  // foreach peer
-  // -------------------------------------------------
-  for (auto&& i_p : m_peer_active_vec_v4) {
-    if (!i_p) {
-      continue;
-    }
-    peer& l_p = *i_p;
-    // -----------------------------------------
-    // check state
-    // -----------------------------------------
-    if (l_p.get_state() == peer::STATE_NONE) {
-      continue;
-    }
-    // -----------------------------------------
-    // get utp conn
-    // -could be null due to shutdown
-    // -----------------------------------------
-    utp_socket* l_utp_conn = l_p.get_utp_conn();
-    if (!l_utp_conn) {
-      TRC_ERROR("[PEER: %s] [STATE: %d] utp_conn == null",
-                l_p.get_host().c_str(), l_p.get_state());
-      return NTRNT_STATUS_OK;
-    }
-    // -----------------------------------------
-    // write until EAGAIN
-    // -----------------------------------------
-    nbq& l_q = l_p.get_out_q();
-    while (l_q.read_avail()) {
-      ssize_t l_s;
-      int32_t l_try_read = l_q.b_read_avail();
-      l_s = utp_write(l_utp_conn, l_q.b_read_ptr(), l_try_read);
-      // ---------------------------------
-      // socket no longer writable
-      // ---------------------------------
-      if (l_s == 0) {
-        break;
-      }
-      // ---------------------------------
-      // shrink q  by read
-      // ---------------------------------
-      else if (l_s > 0) {
-        l_p.m_stat_bytes_sent += l_s;
-        l_q.b_read_incr(l_s);
-        l_q.shrink();
-      }
-    }
-  }
-  return NTRNT_STATUS_OK;
+  return dequeue_out_vec(m_peer_active_vec_v4);
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -995,53 +1091,29 @@ int32_t peer_mgr::dequeue_out_v4(void) {
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 int32_t peer_mgr::dequeue_out_v6(void) {
-  // -------------------------------------------------
-  // foreach peer
-  // -------------------------------------------------
-  for (auto&& i_p : m_peer_active_vec_v6) {
+  return dequeue_out_vec(m_peer_active_vec_v6);
+}
+//! ----------------------------------------------------------------------------
+//! \details: write queued output for each active peer until utp's send
+//!           window is full (utp_write returns 0) -remaining data is flushed
+//!           from UTP_STATE_WRITABLE when the window opens.
+//! \return:  NTRNT_STATUS_OK
+//! \param:   a_vec: peers to service
+//! ----------------------------------------------------------------------------
+int32_t peer_mgr::dequeue_out_vec(peer_vec_t& a_vec) {
+  for (auto&& i_p : a_vec) {
     if (!i_p) {
       continue;
     }
     peer& l_p = *i_p;
-    // -----------------------------------------
-    // check state
-    // -----------------------------------------
     if (l_p.get_state() == peer::STATE_NONE) {
       continue;
     }
-    // -----------------------------------------
-    // get utp conn
-    // -could be null due to shutdown
-    // -----------------------------------------
-    utp_socket* l_utp_conn = l_p.get_utp_conn();
-    if (!l_utp_conn) {
-      TRC_ERROR("[PEER: %s] [STATE: %d] utp_conn == null",
-                l_p.get_host().c_str(), l_p.get_state());
-      return NTRNT_STATUS_OK;
+    // could be null due to shutdown -skip this peer only
+    if (!l_p.get_utp_conn()) {
+      continue;
     }
-    // -----------------------------------------
-    // write until eagain
-    // -----------------------------------------
-    nbq& l_q = l_p.get_out_q();
-    while (l_q.read_avail()) {
-      ssize_t l_s;
-      int32_t l_try_read = l_q.b_read_avail();
-      l_s = utp_write(l_utp_conn, l_q.b_read_ptr(), l_try_read);
-      // ---------------------------------
-      // socket no longer writable
-      // ---------------------------------
-      if (l_s == 0) {
-        break;
-      }
-      // ---------------------------------
-      // shrink q  by read
-      // ---------------------------------
-      else if (l_s > 0) {
-        l_p.m_stat_bytes_sent += l_s;
-        l_q.b_read_incr(l_s);
-        l_q.shrink();
-      }
-    }
+    l_p.flush_out_q();
   }
   return NTRNT_STATUS_OK;
 }

@@ -35,6 +35,7 @@ class dht_mgr {
   // -------------------------------------------------
   int32_t bootstrap_dq(void);
   int32_t announce(void);
+  void search_done(int a_af);
   int32_t periodic(void);
   // -------------------------------------------------
   // public static methods
@@ -58,6 +59,16 @@ class dht_mgr {
   session& m_session;
   dhsco* m_dhsco;
   id_t m_id;
+  // -------------------------------------------------
+  // search scheduling, per family (0: v4, 1: v6)
+  // -------------------------------------------------
+  int32_t maybe_search(int a_af);
+  int32_t save_state(void);
+  bool m_search_active[2];
+  uint64_t m_search_start_s[2];
+  uint64_t m_next_search_s[2];
+  // persisted routing state path (empty: don't persist)
+  std::string m_state_file;
 };
 }  // namespace ns_ntrnt
 #endif

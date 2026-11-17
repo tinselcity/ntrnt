@@ -84,6 +84,7 @@ session::session(void)
       m_encoding(),
       m_comment(),
       m_stopped(true),
+      m_stop_requested(0),
       m_trackers_enable(true),
       m_peer_id(),
       m_ext_ip(),
@@ -113,7 +114,9 @@ session::session(void)
       m_info_pickr(*this),
       m_pickr(*this),
       m_geoip2_mmdb(nullptr),
-      m_geoip2_db() {
+      m_geoip2_db(),
+      m_check_progress_cb(nullptr),
+      m_check_progress_ctx(nullptr) {
   // -------------------------------------------------
   // set callback
   // -------------------------------------------------
@@ -125,6 +128,11 @@ session::session(void)
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 session::~session(void) {
+  // -------------------------------------------------
+  // peers first -peer/utp teardown calls into pickr,
+  // event loop + sockets, which must still be alive
+  // -------------------------------------------------
+  m_peer_mgr.teardown();
   // -------------------------------------------------
   // dht
   // -------------------------------------------------
@@ -542,6 +550,11 @@ void session::signal(void) {
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 void session::stop(void) {
+  // -------------------------------------------------
+  // record request even if not running yet (eg during
+  // startup piece validation) -run() checks it
+  // -------------------------------------------------
+  m_stop_requested = 1;
   if (m_stopped) {
     return;
   }
@@ -884,16 +897,77 @@ int32_t session::udp_mux(struct sockaddr_storage& a_ss, socklen_t& a_ss_len,
     // -----------------------------------------
     l_s = utp_process_udp(l_ctx, a_msg, a_msg_len, (const sockaddr*)(&a_ss),
                           sas_size(a_ss));
-    // -----------------------------------------
-    // issue deferred acks
-    // -----------------------------------------
-    utp_issue_deferred_acks(l_ctx);
     if (l_s != 1) {
       // TODO noisy due to versioning mismatch with libutp???
       //TRC_ERROR("performing utp_process_udp");
       // TODO soft fail???
       return NTRNT_STATUS_OK;
     }
+  }
+  return NTRNT_STATUS_OK;
+}
+//! ----------------------------------------------------------------------------
+//! \details: drain an edge-triggered udp socket until EAGAIN, mux each
+//!           datagram, then flush utp deferred acks + queued peer output once
+//!           per drained batch (as recommended by libutp).
+//! \return:  NTRNT_STATUS_OK on success
+//! \param:   a_ses: session
+//!           a_fd:  udp socket
+//!           a_v6:  true if ipv6 socket
+//! ----------------------------------------------------------------------------
+static int32_t _udp_drain(session* a_ses, int a_fd, bool a_v6) {
+  static uint8_t s_msg[_MSG_SIZE_MAX];
+  while (true) {
+    struct sockaddr_storage l_from;
+    socklen_t l_from_len = sizeof(l_from);
+    ssize_t l_s;
+    errno = 0;
+    // -1: leave room for the NUL terminator the dht parser appends
+    l_s = recvfrom(a_fd, s_msg, _MSG_SIZE_MAX - 1, 0, (struct sockaddr*)&l_from,
+                   &l_from_len);
+    if (l_s < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if ((errno == EAGAIN) || (errno == EWOULDBLOCK)) {
+        break;
+      }
+      // -------------------------------------------------
+      // icmp errors etc are reported on unconnected udp
+      // sockets on some platforms -keep draining
+      // -------------------------------------------------
+      if ((errno == ECONNREFUSED) || (errno == EHOSTUNREACH) ||
+          (errno == ENETUNREACH)) {
+        continue;
+      }
+      TRC_ERROR("error performing recvfrom. Reason: %s\n", strerror(errno));
+      break;
+    }
+    // zero-length datagrams are legal -skip
+    if (l_s == 0) {
+      continue;
+    }
+    // -------------------------------------------------
+    // mux -errors from one datagram must not stop the
+    // drain (edge-triggered: we would not be woken again
+    // for data already queued)
+    // -------------------------------------------------
+    int32_t l_ms;
+    l_ms = a_ses->udp_mux(l_from, l_from_len, s_msg, (uint32_t)l_s);
+    UNUSED(l_ms);
+  }
+  // -------------------------------------------------
+  // flush acks once per batch + dequeue peer output
+  // -------------------------------------------------
+  utp_issue_deferred_acks(a_ses->get_peer_mgr().get_utp_ctx());
+  int32_t l_s;
+  if (a_v6) {
+    l_s = a_ses->get_peer_mgr().dequeue_out_v6();
+  } else {
+    l_s = a_ses->get_peer_mgr().dequeue_out_v4();
+  }
+  if (l_s == NTRNT_STATUS_ERROR) {
+    TRC_ERROR("performing dequeue_out");
   }
   return NTRNT_STATUS_OK;
 }
@@ -927,12 +1001,21 @@ int32_t session::setup_udp(void) {
   _SET_SOCK_OPT(m_udp_fd, SOL_SOCKET, SO_REUSEPORT, 1);
 #endif
   // -------------------------------------------------
-  // set faster recv timeout
+  // enlarge kernel socket buffers -many concurrent utp
+  // connections w/ 1MB windows overflow the defaults
+  // causing silent drops and utp window collapse
+  // -soft fail (capped by net.core.[rw]mem_max)
   // -------------------------------------------------
-  struct timeval tv;
-  tv.tv_sec = 1;
-  tv.tv_usec = 0;
-  setsockopt(m_udp_fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
+  {
+    int l_sz = NTRNT_SESSION_UDP_SOCK_BUF_SIZE;
+    if (setsockopt(m_udp_fd, SOL_SOCKET, SO_RCVBUF, &l_sz, sizeof(l_sz)) != 0) {
+      TRC_WARN("setting SO_RCVBUF. Reason: %s", strerror(errno));
+    }
+    l_sz = NTRNT_SESSION_UDP_SOCK_BUF_SIZE;
+    if (setsockopt(m_udp_fd, SOL_SOCKET, SO_SNDBUF, &l_sz, sizeof(l_sz)) != 0) {
+      TRC_WARN("setting SO_SNDBUF. Reason: %s", strerror(errno));
+    }
+  }
   // -------------------------------------------------
   // Can set with set_sock_opt???
   // -------------------------------------------------
@@ -995,63 +1078,7 @@ int32_t session::udp_fd_readable_cb(void* a_data) {
     return NTRNT_STATUS_ERROR;
   }
   session* l_ses = (session*)(a_data);
-  int32_t l_fd = l_ses->get_udp_fd();
-  // -------------------------------------------------
-  // buffer setup
-  // -------------------------------------------------
-  static uint8_t* s_msg = nullptr;
-  if (!s_msg) {
-    s_msg = (uint8_t*)malloc(_MSG_SIZE_MAX);
-  }
-  // -------------------------------------------------
-  // recvfrom
-  // -------------------------------------------------
-  while (true) {
-    // -----------------------------------------
-    // clear buffer
-    // -----------------------------------------
-    struct sockaddr_storage l_from;
-    socklen_t l_from_len = sizeof(l_from);
-    int32_t l_s;
-    errno = 0;
-    l_s = recvfrom(l_fd, s_msg, _MSG_SIZE_MAX, 0, (struct sockaddr*)&l_from,
-                   &l_from_len);
-    if (l_s < 0) {
-      // ---------------------------------
-      // EAGAIN
-      // ---------------------------------
-      if (errno == EAGAIN) {
-        // -------------------------
-        // rearm
-        // -------------------------
-        evr_loop* l_evr = l_ses->get_evr_loop();
-        l_s = l_evr->mod_fd(l_fd,
-                            EVR_FILE_ATTR_MASK_READ | EVR_FILE_ATTR_MASK_WRITE |
-                                EVR_FILE_ATTR_MASK_STATUS_ERROR |
-                                EVR_FILE_ATTR_MASK_HUP | EVR_FILE_ATTR_MASK_ET,
-                            &(l_ses->get_evr_udp_fd()));
-        // -------------------------
-        // TODO -only if signaled data???
-        // -------------------------
-        return udp_fd_writeable_cb(a_data);
-      }
-      TRC_ERROR("error performing recvfrom. Reason: %s\n", strerror(errno));
-      return NTRNT_STATUS_ERROR;
-    }
-    if (l_s == 0) {
-      return NTRNT_STATUS_OK;
-    }
-    // -----------------------------------------
-    // mux
-    // -----------------------------------------
-    uint32_t l_len = (uint32_t)l_s;
-    l_s = l_ses->udp_mux(l_from, l_from_len, s_msg, l_len);
-    if (l_s != NTRNT_STATUS_OK) {
-      TRC_ERROR("performing udp_mux");
-      return NTRNT_STATUS_ERROR;
-    }
-  }
-  return NTRNT_STATUS_OK;
+  return _udp_drain(l_ses, l_ses->get_udp_fd(), false);
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -1113,12 +1140,23 @@ int32_t session::setup_udp6(void) {
   _SET_SOCK_OPT(m_udp6_fd, SOL_SOCKET, SO_REUSEPORT, 1);
 #endif
   // -------------------------------------------------
-  // set faster recv timeout
+  // enlarge kernel socket buffers -many concurrent utp
+  // connections w/ 1MB windows overflow the defaults
+  // causing silent drops and utp window collapse
+  // -soft fail (capped by net.core.[rw]mem_max)
   // -------------------------------------------------
-  struct timeval tv;
-  tv.tv_sec = 1;
-  tv.tv_usec = 0;
-  setsockopt(m_udp6_fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
+  {
+    int l_sz = NTRNT_SESSION_UDP_SOCK_BUF_SIZE;
+    if (setsockopt(m_udp6_fd, SOL_SOCKET, SO_RCVBUF, &l_sz, sizeof(l_sz)) !=
+        0) {
+      TRC_WARN("setting SO_RCVBUF. Reason: %s", strerror(errno));
+    }
+    l_sz = NTRNT_SESSION_UDP_SOCK_BUF_SIZE;
+    if (setsockopt(m_udp6_fd, SOL_SOCKET, SO_SNDBUF, &l_sz, sizeof(l_sz)) !=
+        0) {
+      TRC_WARN("setting SO_SNDBUF. Reason: %s", strerror(errno));
+    }
+  }
   // -------------------------------------------------
   // Can set with set_sock_opt???
   // -------------------------------------------------
@@ -1182,67 +1220,7 @@ int32_t session::udp6_fd_readable_cb(void* a_data) {
     return NTRNT_STATUS_ERROR;
   }
   session* l_ses = (session*)(a_data);
-  int32_t l_fd = l_ses->get_udp6_fd();
-  // -------------------------------------------------
-  // buffer setup
-  // -------------------------------------------------
-  static uint8_t* s6_msg = nullptr;
-  if (!s6_msg) {
-    s6_msg = (uint8_t*)malloc(_MSG_SIZE_MAX);
-  }
-  // -------------------------------------------------
-  // recvfrom
-  // -------------------------------------------------
-  while (true) {
-    // -----------------------------------------
-    // clear buffer
-    // -----------------------------------------
-    memset(s6_msg, 0, _MSG_SIZE_MAX);
-    // -----------------------------------------
-    // recvfrom
-    // -----------------------------------------
-    struct sockaddr_storage l_from;
-    socklen_t l_from_len = sizeof(l_from);
-    int32_t l_s;
-    errno = 0;
-    l_s = recvfrom(l_fd, s6_msg, _MSG_SIZE_MAX, 0, (struct sockaddr*)&l_from,
-                   &l_from_len);
-    if (l_s < 0) {
-      // ---------------------------------
-      // EAGAIN
-      // ---------------------------------
-      if (errno == EAGAIN) {
-        // -------------------------
-        // rearm
-        // -------------------------
-        evr_loop* l_evr = l_ses->get_evr_loop();
-        l_s = l_evr->mod_fd(l_fd,
-                            EVR_FILE_ATTR_MASK_READ | EVR_FILE_ATTR_MASK_WRITE |
-                                EVR_FILE_ATTR_MASK_STATUS_ERROR |
-                                EVR_FILE_ATTR_MASK_HUP | EVR_FILE_ATTR_MASK_ET,
-                            &(l_ses->get_evr_udp6_fd()));
-        // -------------------------
-        // TODO -only if signaled data???
-        // -------------------------
-        return udp6_fd_writeable_cb(a_data);
-      }
-      TRC_ERROR("error performing recvfrom. Reason: %s\n", strerror(errno));
-      return NTRNT_STATUS_ERROR;
-    } else if (l_s == 0) {
-      return NTRNT_STATUS_OK;
-    }
-    // -----------------------------------------
-    // mux
-    // -----------------------------------------
-    else {
-      uint32_t l_len = (uint32_t)l_s;
-      l_s = l_ses->udp_mux(l_from, l_from_len, s6_msg, l_len);
-      if (l_s != NTRNT_STATUS_OK) {
-        return NTRNT_STATUS_ERROR;
-      }
-    }
-  }
-  return NTRNT_STATUS_OK;
+  return _udp_drain(l_ses, l_ses->get_udp6_fd(), true);
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -1515,6 +1493,10 @@ int32_t session::run(void) {
   if (!m_is_initd) {
     return NTRNT_STATUS_ERROR;
   }
+  // stop requested before run (eg ctrl-c during init)
+  if (m_stop_requested) {
+    return NTRNT_STATUS_OK;
+  }
   m_stopped = false;
   // -------------------------------------------------
   // init trackers
@@ -1572,7 +1554,7 @@ int32_t session::run(void) {
   // -------------------------------------------------
   // run
   // -------------------------------------------------
-  while (!m_stopped) {
+  while (!m_stopped && !m_stop_requested) {
     // -----------------------------------------
     // run event loop
     // -----------------------------------------

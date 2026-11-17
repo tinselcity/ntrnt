@@ -134,8 +134,8 @@ typedef std::priority_queue<evr_event_t*, std::vector<evr_event_t*>,
 //! ----------------------------------------------------------------------------
 class evr {
  public:
-  evr(){};
-  virtual ~evr(){};
+  evr() {};
+  virtual ~evr() {};
   virtual int wait(evr_events_t* a_ev, int a_max_events,
                    int a_timeout_msec) = 0;
   virtual int add(int a_fd, uint32_t a_attr_mask, evr_fd_t* a_evr_fd_event) = 0;

@@ -84,7 +84,7 @@ class nconn_tls : public nconn_tcp {
     m_scheme = SCHEME_TLS;
   };
   // Destructor
-  ~nconn_tls(){};
+  ~nconn_tls() {};
   int32_t set_opt(uint32_t a_opt, const void* a_buf, uint32_t a_len);
   int32_t get_opt(uint32_t a_opt, void** a_buf, uint32_t* a_len);
   bool is_listening(void) { return (m_tls_state == TLS_STATE_LISTENING); };

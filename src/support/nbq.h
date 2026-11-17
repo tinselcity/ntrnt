@@ -5,8 +5,8 @@
 //! ----------------------------------------------------------------------------
 #include <stddef.h>
 #include <sys/types.h>
-#include <list>
 #include <cstdint>
+#include <list>
 namespace ns_ntrnt {
 //! ----------------------------------------------------------------------------
 //! internal fwd decl's

@@ -12,6 +12,7 @@
 #include "support/nbq.h"
 #include "support/ndebug.h"
 #include "support/sha1.h"
+#include "support/time_util.h"
 #include "support/trace.h"
 #include "support/util.h"
 namespace ns_ntrnt {
@@ -95,12 +96,53 @@ int32_t pickr::init(info_pickr& a_info_pickr) {
   // -------------------------------------------------
   // validate
   // -------------------------------------------------
-  for (size_t i_idx = 0; i_idx < m_pieces.get_size(); ++i_idx) {
+  // -------------------------------------------------
+  // progress reporting: only once the check has run
+  // long enough to be noticeable (fresh downloads hit
+  // EOF immediately and report nothing), then at most
+  // every _CHECK_PROGRESS_INTERVAL_MS
+  // -------------------------------------------------
+#define _CHECK_PROGRESS_DELAY_MS 250
+#define _CHECK_PROGRESS_INTERVAL_MS 200
+  check_progress_cb_t l_cb = m_session.get_check_progress_cb();
+  void* l_cb_ctx = m_session.get_check_progress_ctx();
+  uint64_t l_start_ms = get_time_ms();
+  uint64_t l_last_ms = 0;
+  bool l_reported = false;
+  size_t l_total = m_pieces.get_size();
+  size_t l_valid = 0;
+  size_t l_done = 0;
+  for (size_t i_idx = 0; i_idx < l_total; ++i_idx) {
+    // -----------------------------------------
+    // abort promptly on stop (ctrl-c) -hashing
+    // a large existing download can take a while
+    // -----------------------------------------
+    if (m_session.get_stop_requested()) {
+      TRC_DEBUG("stop requested -aborting piece validation");
+      if (l_cb && l_reported) {
+        l_cb(l_cb_ctx, l_done, l_total, l_valid, true);
+      }
+      return NTRNT_STATUS_OK;
+    }
     bool l_f = false;
     l_f = validate_piece(i_idx);
     if (l_f) {
       m_pieces.set(i_idx, true);
+      ++l_valid;
     }
+    l_done = i_idx + 1;
+    if (l_cb) {
+      uint64_t l_now_ms = get_time_ms();
+      if ((l_now_ms >= (l_start_ms + _CHECK_PROGRESS_DELAY_MS)) &&
+          (l_now_ms >= (l_last_ms + _CHECK_PROGRESS_INTERVAL_MS))) {
+        l_cb(l_cb_ctx, l_done, l_total, l_valid, false);
+        l_last_ms = l_now_ms;
+        l_reported = true;
+      }
+    }
+  }
+  if (l_cb && l_reported) {
+    l_cb(l_cb_ctx, l_done, l_total, l_valid, true);
   }
   if (m_pieces.has_all()) {
     TRC_DEBUG("has all pieces");
@@ -196,7 +238,10 @@ bool pickr::validate_piece(uint32_t a_piece) {
   // -------------------------------------------------
   const id_t& l_sha1_exp = l_ids[a_piece];
   id_t l_sha1_act;
-  m_stub.calc_sha1(l_sha1_act, l_off, l_len);
+  if (m_stub.calc_sha1(l_sha1_act, l_off, l_len) != NTRNT_STATUS_OK) {
+    // short / missing data -piece not present
+    return false;
+  }
   // -------------------------------------------------
   // compare
   // -------------------------------------------------

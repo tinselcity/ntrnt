@@ -8,11 +8,11 @@
 #include <stdint.h>
 #include <string>
 #include <unordered_map>
-#include "ntrnt/types.h"
-#include "core/pickr.h"
 #include "core/info_pickr.h"
 #include "core/peer_mgr.h"
+#include "core/pickr.h"
 #include "evr/evr.h"
+#include "ntrnt/types.h"
 //! ----------------------------------------------------------------------------
 //! ext fwd decl's
 //! ----------------------------------------------------------------------------
@@ -30,6 +30,15 @@ class geoip2_mmdb;
 //! types
 //! ----------------------------------------------------------------------------
 typedef std::list<tracker*> tracker_list_t;
+// ---------------------------------------------------------
+// progress of checking (hashing) existing data on startup
+// a_done:     pieces checked so far
+// a_total:    total pieces
+// a_valid:    pieces found valid (already downloaded)
+// a_finished: true on the final call (complete or aborted)
+// ---------------------------------------------------------
+typedef void (*check_progress_cb_t)(void* a_ctx, size_t a_done, size_t a_total,
+                                    size_t a_valid, bool a_finished);
 typedef std::unordered_map<uint32_t, tracker_udp_rqst*> tid_tracker_udp_map_t;
 //! ----------------------------------------------------------------------------
 //! \class: session
@@ -79,6 +88,7 @@ class session {
   // get
   // -------------------------------------------------
   bool get_stopped(void) { return (bool)m_stopped; }
+  bool get_stop_requested(void) { return (bool)m_stop_requested; }
   nresolver& get_resolver(void) { return *m_nresolver; }
   SSL_CTX* get_client_ssl_ctx(void) { return m_client_ssl_ctx; }
   evr_loop* get_evr_loop(void) { return m_evr_loop; }
@@ -109,6 +119,14 @@ class session {
   void set_ext_port(uint16_t a_port) { m_ext_port = a_port; }
   void set_no_accept(bool a_flag) { m_no_accept = a_flag; }
   void set_peer(const std::string& a_str) { m_peer = a_str; }
+  void set_check_progress_cb(check_progress_cb_t a_cb, void* a_ctx) {
+    m_check_progress_cb = a_cb;
+    m_check_progress_ctx = a_ctx;
+  }
+  check_progress_cb_t get_check_progress_cb(void) {
+    return m_check_progress_cb;
+  }
+  void* get_check_progress_ctx(void) { return m_check_progress_ctx; }
   void set_ext_address_v4(const std::string& a_str) {
     m_ext_address_v4 = a_str;
   }
@@ -176,7 +194,10 @@ class session {
   // -------------------------------------------------
   // state
   // -------------------------------------------------
-  sig_atomic_t m_stopped;
+  volatile sig_atomic_t m_stopped;
+  // set by stop() (incl. from a signal handler) at any time -never cleared,
+  // so a stop requested before/while run() starts is not lost
+  volatile sig_atomic_t m_stop_requested;
   bool m_trackers_enable;
   std::string m_peer_id;
   std::string m_ext_ip;
@@ -222,6 +243,11 @@ class session {
   // -------------------------------------------------
   geoip2_mmdb* m_geoip2_mmdb;
   std::string m_geoip2_db;
+  // -------------------------------------------------
+  // startup data check progress reporting
+  // -------------------------------------------------
+  check_progress_cb_t m_check_progress_cb;
+  void* m_check_progress_ctx;
 };
 }  // namespace ns_ntrnt
 #endif

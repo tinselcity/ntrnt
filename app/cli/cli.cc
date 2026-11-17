@@ -56,6 +56,38 @@ ns_ntrnt::session* g_session = NULL;
 ns_is2::srvr* g_srvr = NULL;
 #endif
 //! ----------------------------------------------------------------------------
+//! \details: progress of checking (hashing) existing data on startup -called
+//!           by the library from its (blocking) validation loop
+//! \return:  NA
+//! \param:   see ns_ntrnt::check_progress_cb_t
+//! ----------------------------------------------------------------------------
+static void _check_progress(void* a_ctx, size_t a_done, size_t a_total,
+                            size_t a_valid, bool a_finished) {
+  (void)a_ctx;
+  if (!a_total) {
+    return;
+  }
+#define _CHECK_BAR_WIDTH 30
+  size_t l_pct = (a_done * 100) / a_total;
+  size_t l_fill = (a_done * _CHECK_BAR_WIDTH) / a_total;
+  char l_bar[_CHECK_BAR_WIDTH + 1];
+  for (size_t i_b = 0; i_b < _CHECK_BAR_WIDTH; ++i_b) {
+    l_bar[i_b] = (i_b < l_fill) ? '#' : '.';
+  }
+  l_bar[_CHECK_BAR_WIDTH] = '\0';
+  const char* l_label = "Checking existing data";
+  if (a_finished) {
+    l_label = (a_done == a_total) ? "Checked existing data "
+                                  : "Check aborted         ";
+  }
+  NDBG_OUTPUT("%s%s%s: [%s] %3lu%% %lu/%lu pieces (%s%lu%s valid)%s",
+              ANSI_COLOR_FG_CYAN, l_label, ANSI_COLOR_OFF, l_bar,
+              (unsigned long)l_pct, (unsigned long)a_done,
+              (unsigned long)a_total, ANSI_COLOR_FG_GREEN,
+              (unsigned long)a_valid, ANSI_COLOR_OFF, a_finished ? "\n" : "\r");
+  fflush(stdout);
+}
+//! ----------------------------------------------------------------------------
 //! \details: display_status
 //! \return:  TODO
 //! \param:   TODO
@@ -75,20 +107,25 @@ static int32_t _t_display_status(void* a_data) {
       NDBG_OUTPUT("%sRequesting Metadata Pieces%s\n", ANSI_COLOR_FG_MAGENTA,
                   ANSI_COLOR_OFF);
       NDBG_OUTPUT(
-          "+-------------------------+--------------------------------+\n");
+          "+-------------------------------------+-----------------------------"
+          "---+\n");
       NDBG_OUTPUT(
-          "| %sPeers%s (connected/total) | %sPieces%s (requested/recvd/total) "
-          "|\n",
+          "| %sPeers%s (in progress/connected/total) | %sPieces%s "
+          "(requested/recvd/total) |\n",
           ANSI_COLOR_FG_YELLOW, ANSI_COLOR_OFF, ANSI_COLOR_FG_BLUE,
           ANSI_COLOR_OFF);
       NDBG_OUTPUT(
-          "+-------------------------+--------------------------------+\n");
+          "+-------------------------------------+-----------------------------"
+          "---+\n");
       s_show_info_progress_heading = true;
     }
     NDBG_OUTPUT(
-        "|           %s%6lu%s/%6lu |                    %3lu/%s%3lu%s/%3lu |\r",
-        ANSI_COLOR_FG_YELLOW, l_peer_mgr.get_peer_connected_vec().size(),
-        ANSI_COLOR_OFF, l_peer_mgr.get_peer_vec().size(),
+        "|                %6lu/%s%6lu%s/%6lu |                    "
+        "%3lu/%s%3lu%s/%3lu "
+        "|\r",
+        l_peer_mgr.get_stat_num_half_open(), ANSI_COLOR_FG_YELLOW,
+        l_peer_mgr.get_stat_num_connected(), ANSI_COLOR_OFF,
+        l_peer_mgr.get_peer_vec().size(),
         l_info_pickr.get_stat_num_pieces_rqstd(), ANSI_COLOR_FG_BLUE,
         l_info_pickr.get_stat_num_pieces_recvd(), ANSI_COLOR_OFF,
         l_info_pickr.get_info_buf_pieces_size());
@@ -96,31 +133,34 @@ static int32_t _t_display_status(void* a_data) {
     if (!s_show_progress_heading) {
       if (s_show_info_progress_heading) {
         NDBG_OUTPUT(
-            "|           %s%6lu%s/%6lu |                    %3lu/%s%3lu%s/%3lu "
+            "|                %6lu/%s%6lu%s/%6lu |                    "
+            "%3lu/%s%3lu%s/%3lu "
             "|\n",
-            ANSI_COLOR_FG_YELLOW, l_peer_mgr.get_peer_connected_vec().size(),
-            ANSI_COLOR_OFF, l_peer_mgr.get_peer_vec().size(),
+            l_peer_mgr.get_stat_num_half_open(), ANSI_COLOR_FG_YELLOW,
+            l_peer_mgr.get_stat_num_connected(), ANSI_COLOR_OFF,
+            l_peer_mgr.get_peer_vec().size(),
             l_info_pickr.get_stat_num_pieces_rqstd(), ANSI_COLOR_FG_BLUE,
             l_info_pickr.get_stat_num_pieces_recvd(), ANSI_COLOR_OFF,
             l_info_pickr.get_info_buf_pieces_size());
         NDBG_OUTPUT(
-            "+-------------------------+--------------------------------+\n");
+            "+-------------------------------------+---------------------------"
+            "-----+\n");
       }
       NDBG_OUTPUT("%sRequesting Pieces for torrent%s:\n", ANSI_COLOR_FG_CYAN,
                   ANSI_COLOR_OFF);
       NDBG_OUTPUT("  %s%s%s\n", ANSI_COLOR_FG_WHITE,
                   l_info_pickr.get_info_name().c_str(), ANSI_COLOR_OFF);
       NDBG_OUTPUT(
-          "+-------------------------+--------------------------+--------------"
-          "--------+\n");
+          "+-------------------------------------+--------------------------+"
+          "----------------------+\n");
       NDBG_OUTPUT(
-          "| %sPeers%s (connected/total) | %sBlocks%s (requested/recvd) | "
-          "%sPieces%s (recvd/total) |\n",
+          "| %sPeers%s (in progress/connected/total) | %sBlocks%s "
+          "(requested/recvd) | %sPieces%s (recvd/total) |\n",
           ANSI_COLOR_FG_YELLOW, ANSI_COLOR_OFF, ANSI_COLOR_FG_MAGENTA,
           ANSI_COLOR_OFF, ANSI_COLOR_FG_GREEN, ANSI_COLOR_OFF);
       NDBG_OUTPUT(
-          "+-------------------------+--------------------------+--------------"
-          "--------+\n");
+          "+-------------------------------------+--------------------------+"
+          "----------------------+\n");
       s_show_progress_heading = true;
     }
     const char* l_recv_chr = ANSI_COLOR_FG_GREEN;
@@ -128,14 +168,15 @@ static int32_t _t_display_status(void* a_data) {
       l_recv_chr = ANSI_COLOR_BG_GREEN;
     }
     NDBG_OUTPUT(
-        "|           %s%6lu%s/%6lu |        %8lu/%s%8lu%s |    %s%8lu%s/%8lu "
+        "|                %6lu/%s%6lu%s/%6lu |        %8lu/%s%8lu%s |    "
+        "%s%8lu%s/%8lu "
         "|\r",
-        ANSI_COLOR_FG_YELLOW, l_peer_mgr.get_peer_connected_vec().size(),
-        ANSI_COLOR_OFF, l_peer_mgr.get_peer_vec().size(),
-        l_pickr.get_stat_num_blocks_rqstd(), ANSI_COLOR_FG_MAGENTA,
-        l_pickr.get_stat_num_blocks_recvd(), ANSI_COLOR_OFF, l_recv_chr,
-        l_pickr.get_pieces().get_count(), ANSI_COLOR_OFF,
-        l_pickr.get_pieces().get_size());
+        l_peer_mgr.get_stat_num_half_open(), ANSI_COLOR_FG_YELLOW,
+        l_peer_mgr.get_stat_num_connected(), ANSI_COLOR_OFF,
+        l_peer_mgr.get_peer_vec().size(), l_pickr.get_stat_num_blocks_rqstd(),
+        ANSI_COLOR_FG_MAGENTA, l_pickr.get_stat_num_blocks_recvd(),
+        ANSI_COLOR_OFF, l_recv_chr, l_pickr.get_pieces().get_count(),
+        ANSI_COLOR_OFF, l_pickr.get_pieces().get_size());
   }
   // -------------------------------------------------
   // fire status
@@ -258,7 +299,16 @@ ns_is2::h_resp_t ntrnt_api_handler::do_get(
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 static void _sig_handler(int signo) {
+  // -------------------------------------------------
+  // note: only async-signal-safe calls in here
+  // -------------------------------------------------
+  static volatile sig_atomic_t s_sigint_count = 0;
   if (signo == SIGINT) {
+    // second ctrl-c: force quit
+    if (s_sigint_count) {
+      _exit(130);
+    }
+    s_sigint_count = 1;
 #ifdef ENABLE_IS2
     if (g_srvr) {
       g_srvr->stop();
@@ -268,8 +318,9 @@ static void _sig_handler(int signo) {
     if (g_session) {
       g_session->stop();
     }
-    // for display
-    NDBG_OUTPUT("\n");
+    // for display (newline after \r status line)
+    ssize_t l_w = write(STDOUT_FILENO, "\n", 1);
+    (void)l_w;
   }
 }
 //! ----------------------------------------------------------------------------
@@ -697,6 +748,8 @@ int main(int argc, char** argv) {
   if (!l_peer.empty()) {
     l_ses.set_peer(l_peer);
   }
+  // show progress while checking existing data
+  l_ses.set_check_progress_cb(_check_progress, nullptr);
   // -------------------------------------------------
   // detect if magnet link
   // -------------------------------------------------

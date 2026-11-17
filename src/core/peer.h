@@ -7,7 +7,6 @@
 #include <string.h>
 #include <string>
 #include "ntrnt/ntrnt.h"
-#include "support/nbq.h"
 #include "support/btfield.h"
 #include "support/nbq.h"
 //! ----------------------------------------------------------------------------
@@ -181,6 +180,8 @@ class peer {
     return m_ltep_msg_support_ut_metadata;
   }
   nbq& get_out_q(void) { return m_out_q; }
+  uint64_t get_next_connect_s(void) const { return m_next_connect_s; }
+  void flush_out_q(void);
   // -------------------------------------------------
   // operators
   // -------------------------------------------------
@@ -340,6 +341,12 @@ class peer {
   std::string m_geoip2_city;
   double m_geoip2_lat;
   double m_geoip2_lon;
+  // -------------------------------------------------
+  // reconnect backoff / keepalive (persist across reset)
+  // -------------------------------------------------
+  uint32_t m_connect_fail_count;
+  uint64_t m_next_connect_s;
+  uint64_t m_last_keepalive_s;
   // -------------------------------------------------
   // friends
   // -------------------------------------------------

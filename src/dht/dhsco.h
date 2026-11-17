@@ -11,8 +11,8 @@
 // ---------------------------------------------------------
 // c++ std
 // ---------------------------------------------------------
-#include <string>
 #include <queue>
+#include <string>
 #include <vector>
 //! ----------------------------------------------------------------------------
 //! constants
@@ -95,6 +95,7 @@ class dhsco {
   // dequeue bootstrap from loaded state
   // -------------------------------------------------
   int32_t bootstrap_dq(void);
+  void add_bootstrap_node(const sas_t& a_sas) { m_bootstrap_nodes.push(a_sas); }
   // -------------------------------------------------
   // display dht state
   // -------------------------------------------------

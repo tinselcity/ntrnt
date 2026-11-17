@@ -67,16 +67,25 @@ class peer_mgr {
   int32_t dequeue_out(void);
   int32_t dequeue_out_v4(void);
   int32_t dequeue_out_v6(void);
+  int32_t dequeue_out_vec(peer_vec_t& a_vec);
+  void teardown(void);
+  int32_t fill_slots(void);
+  void request_fill(void);
+  int32_t pm_fill_once(void);
+  int32_t pm_fill_periodic(void);
   // -------------------------------------------------
   // set
   // -------------------------------------------------
   void set_cfg_max_conn(size_t a_num) { m_cfg_max_conn = a_num; }
+  void set_cfg_max_half_open(size_t a_num) { m_cfg_max_half_open = a_num; }
   void set_no_accept(bool a_flag) { m_no_accept = a_flag; }
   // -------------------------------------------------
   // get
   // -------------------------------------------------
   peer_vec_t& get_peer_vec(void) { return m_peer_vec; }
   peer_vec_t& get_peer_connected_vec(void) { return m_peer_connected_vec; }
+  size_t get_stat_num_connected(void) const { return m_stat_num_connected; }
+  size_t get_stat_num_half_open(void) const { return m_stat_num_half_open; }
   bool get_no_accept(void) { return m_no_accept; }
   utp_context* get_utp_ctx(void) { return m_utp_ctx; }
   // -------------------------------------------------
@@ -123,8 +132,13 @@ class peer_mgr {
   // settings
   // -------------------------------------------------
   size_t m_cfg_max_conn;
+  size_t m_cfg_max_half_open;
   bool m_no_accept;
   size_t m_peer_vec_idx;
+  bool m_fill_pending;
+  bool m_tearing_down;
+  size_t m_stat_num_connected;
+  size_t m_stat_num_half_open;
   // -------------------------------------------------
   // debugging
   // -------------------------------------------------

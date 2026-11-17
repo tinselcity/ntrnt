@@ -175,3 +175,20 @@ add_custom_target(release
 add_custom_target(docs
   COMMAND doxygen ${CMAKE_CURRENT_SOURCE_DIR}/doxygen.conf WORKING_DIRECTORY ${PROJECT_BINARY_DIR}
 )
+# ------------------------------------------------------------------------------
+# format (clang-format -i over include/ src/ tests/ app/ util/ via format.sh)
+# ------------------------------------------------------------------------------
+find_program(CLANG_FORMAT_EXE clang-format)
+if(CLANG_FORMAT_EXE)
+  add_custom_target(format
+    COMMAND ${CMAKE_SOURCE_DIR}/format.sh
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    COMMENT "Formatting sources with ${CLANG_FORMAT_EXE}"
+    VERBATIM
+  )
+else()
+  add_custom_target(format
+    COMMAND ${CMAKE_COMMAND} -E echo "clang-format not found -install it (eg: sudo apt-get install clang-format)"
+    COMMAND ${CMAKE_COMMAND} -E false
+  )
+endif()
