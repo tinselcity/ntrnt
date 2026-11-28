@@ -323,17 +323,33 @@ int32_t dht_mgr::init(void) {
   if (!l_dir.empty()) {
     m_state_file = l_dir + "/" + _DHT_STATE_FILE;
   }
+  if (m_state_file.empty()) {
+    TRC_WARN("no XDG_STATE_HOME or HOME -dht state will not be saved");
+  } else {
+    TRC_DEBUG("dht state file: %s", m_state_file.c_str());
+  }
+  const char* l_loaded_from = nullptr;
   if (!m_state_file.empty() && _is_own_regular_file(m_state_file.c_str())) {
     l_s = m_dhsco->load(m_state_file);
     if (l_s != NTRNT_STATUS_OK) {
-      TRC_WARN("loading dht state from: %s", m_state_file.c_str());
+      TRC_WARN("failed loading dht state from: %s", m_state_file.c_str());
+    } else {
+      l_loaded_from = m_state_file.c_str();
     }
   } else if (_is_own_regular_file(_DHT_LEGACY_STATE_FILE)) {
     // one-time migration from the old /tmp location
     l_s = m_dhsco->load(_DHT_LEGACY_STATE_FILE);
     if (l_s != NTRNT_STATUS_OK) {
-      TRC_WARN("loading dht state from: %s", _DHT_LEGACY_STATE_FILE);
+      TRC_WARN("failed loading dht state from: %s", _DHT_LEGACY_STATE_FILE);
+    } else {
+      l_loaded_from = _DHT_LEGACY_STATE_FILE;
     }
+  } else if (!m_state_file.empty()) {
+    TRC_DEBUG("no saved dht state at: %s", m_state_file.c_str());
+  }
+  if (l_loaded_from) {
+    TRC_DEBUG("loaded dht state from: %s [NODES: %zu]", l_loaded_from,
+              m_dhsco->bootstrap_size());
   }
   // fall back to well-known routers if no saved nodes
   if (!m_dhsco->bootstrap_size()) {
@@ -359,6 +375,8 @@ int32_t dht_mgr::init(void) {
       }
       freeaddrinfo(l_res);
     }
+    TRC_DEBUG("no saved dht nodes -bootstrapping from routers [NODES: %zu]",
+              m_dhsco->bootstrap_size());
   }
   // -------------------------------------------------
   // *************************************************
@@ -669,6 +687,8 @@ int32_t dht_mgr::save_state(void) {
     ::unlink(l_tmp.c_str());
     return NTRNT_STATUS_ERROR;
   }
+  TRC_DEBUG("saved dht state to: %s [NODES: %d]", m_state_file.c_str(),
+            l_nodes);
   return NTRNT_STATUS_OK;
 }
 //! ----------------------------------------------------------------------------

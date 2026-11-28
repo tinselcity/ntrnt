@@ -44,7 +44,8 @@ typedef struct _block_rqst {
   _block_rqst() : m_ctx(nullptr), m_idx(0), m_off(0), m_len(0), m_time_ms(0) {}
 } block_rqst_t;
 typedef std::vector<block_rqst_t> block_rqst_vec_t;
-//typedef std::list<block_rqst_t> block_rqst_list_t;
+// outstanding requests for one block -more than one only in endgame
+typedef std::vector<block_rqst_t> block_rqst_list_t;
 //! ----------------------------------------------------------------------------
 //! \class pickr
 //! ----------------------------------------------------------------------------
@@ -65,9 +66,7 @@ class pickr {
   // -------------------------------------------------
   // counts
   // -------------------------------------------------
-  typedef std::unordered_map<void*, uint32_t> inflight_map_t;
-  //typedef std::unordered_map<key_t, block_rqst_list_t> block_rqst_list_map_t;
-  typedef std::unordered_map<key_t, block_rqst_t> block_rqst_map_t;
+  typedef std::unordered_map<key_t, block_rqst_list_t> block_rqst_map_t;
   // -------------------------------------------------
   // public methods
   // -------------------------------------------------
@@ -100,6 +99,10 @@ class pickr {
   uint64_t get_stat_rm_br_expired(void) { return m_stat_rm_br_expired; }
   uint64_t get_stat_rm_br_ctx(void) { return m_stat_rm_br_ctx; }
   uint64_t get_stat_rm_br_block(void) { return m_stat_rm_br_block; }
+  uint64_t get_stat_endgame_rqsts(void) { return m_stat_endgame_rqsts; }
+  uint64_t get_stat_cancels(void) { return m_stat_cancels; }
+  size_t get_blocks_missing(void) { return m_blocks_missing; }
+  bool in_endgame(void);
   btfield& get_pieces(void) { return m_pieces; }
   bool complete(void) { return m_complete; }
   size_t get_stat_num_blocks_rqstd(void) { return m_stat_num_blocks_rqstd; }
@@ -119,6 +122,10 @@ class pickr {
   int32_t peer_request_more(peer& a_peer);
   int32_t get_block_rqsts(block_rqst_vec_t& ao_vec, peer& a_peer,
                           const btfield& a_btfield);
+  uint32_t get_endgame_rqsts(block_rqst_vec_t& ao_vec, peer& a_peer,
+                             const btfield& a_btfield, uint32_t a_max);
+  uint32_t block_len(uint32_t a_idx, uint32_t a_blk);
+  void reset_piece(uint32_t a_idx);
   // -------------------------------------------------
   // writing/reading/validating
   // -------------------------------------------------
@@ -133,12 +140,11 @@ class pickr {
   // -------------------------------------------------
   // rqst tracking
   // -------------------------------------------------
+  // invariant: only holds blocks still missing, and
+  // each list is non-empty
   block_rqst_map_t m_block_rqst_map;
-  // -------------------------------------------------
-  // use list for endgame -to allow for multiple
-  // requests for same block
-  // -------------------------------------------------
-  //block_rqst_list_map_t m_block_rqst_list_map;
+  // blocks not yet received (in pieces not yet had)
+  size_t m_blocks_missing;
   size_t m_info_length;
   size_t m_info_piece_length;
   const id_vector_t* m_info_pieces;
@@ -154,6 +160,8 @@ class pickr {
   size_t m_stat_rm_br_block;
   size_t m_stat_num_blocks_rqstd;
   size_t m_stat_num_blocks_recvd;
+  size_t m_stat_endgame_rqsts;
+  size_t m_stat_cancels;
 };
 }  // namespace ns_ntrnt
 #endif

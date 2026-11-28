@@ -23,19 +23,22 @@ set(CMAKE_C_FLAGS "-std=c99")
 # ------------------------------------------------------------------------------
 LIST(APPEND INST_HDRS ${HDRS})
 # ------------------------------------------------------------------------------
-# include paths
+# brew support -SYSTEM so warnings in 3rd party headers (eg rapidjson memcpy
+# on newer clang) aren't turned into errors by -Werror
 # ------------------------------------------------------------------------------
-include_directories(
-    ${CMAKE_CURRENT_BINARY_DIR}
-    # ------------------------------------------------------
-    # brew support
-    # ------------------------------------------------------
+include_directories(SYSTEM
     /usr/local/opt/openssl/include
     /usr/local/opt/miniupnpc/include
     /usr/local/opt/rapidjson/include
     /opt/homebrew/opt/openssl/include
     /opt/homebrew/opt/miniupnpc/include
     /opt/homebrew/opt/rapidjson/include
+)
+# ------------------------------------------------------------------------------
+# include paths
+# ------------------------------------------------------------------------------
+include_directories(
+    ${CMAKE_CURRENT_BINARY_DIR}
     # ------------------------------------------------------
     # sub
     # ------------------------------------------------------

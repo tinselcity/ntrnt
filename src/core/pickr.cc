@@ -27,6 +27,7 @@ pickr::pickr(session& a_session)
       m_mode(MODE_RANDOM),
       //m_inflight_map(),
       m_block_rqst_map(),
+      m_blocks_missing(0),
       m_info_length(0),
       m_info_piece_length(0),
       m_info_pieces(nullptr),
@@ -38,7 +39,9 @@ pickr::pickr(session& a_session)
       m_stat_rm_br_ctx(0),
       m_stat_rm_br_block(0),
       m_stat_num_blocks_rqstd(0),
-      m_stat_num_blocks_recvd(0) {}
+      m_stat_num_blocks_recvd(0),
+      m_stat_endgame_rqsts(0),
+      m_stat_cancels(0) {}
 //! ----------------------------------------------------------------------------
 //! \details: TODO
 //! \return:  TODO
@@ -143,6 +146,16 @@ int32_t pickr::init(info_pickr& a_info_pickr) {
   }
   if (l_cb && l_reported) {
     l_cb(l_cb_ctx, l_done, l_total, l_valid, true);
+  }
+  // -------------------------------------------------
+  // count blocks still to fetch
+  // -------------------------------------------------
+  m_blocks_missing = 0;
+  for (size_t i_idx = 0; i_idx < l_total; ++i_idx) {
+    if (!m_pieces.test(i_idx)) {
+      btfield& l_bf = m_blocks_vec[i_idx]->m_btfield;
+      m_blocks_missing += l_bf.get_size() - l_bf.get_count();
+    }
   }
   if (m_pieces.has_all()) {
     TRC_DEBUG("has all pieces");
@@ -260,43 +273,11 @@ bool pickr::validate_piece(uint32_t a_piece) {
   return true;
 }
 //! ----------------------------------------------------------------------------
-//! \details: rm pending requests -ie for endgame
-//! \return:  TODO
-//! \param:   TODO
-//! ----------------------------------------------------------------------------
-#if 0
-int32_t pickr::rm_block(uint32_t a_idx, uint32_t a_blk, block_rqst_vec_t& ao_vec)
-{
-        // -------------------------------------------------
-        // find block rqst list for key
-        // -------------------------------------------------
-        uint64_t l_key = (((uint64_t)a_idx << 32)) | ((uint64_t)(a_blk));
-        auto i_br = m_block_rqst_map.find(l_key);
-        if (i_br == m_block_rqst_map.end())
-        {
-                return NTRNT_STATUS_OK;
-        }
-        // -------------------------------------------------
-        // add blocks to be removed to output
-        // -------------------------------------------------
-        block_rqst_t& l_br = i_br->second;
-        ao_vec.push_back(l_br);
-        // -------------------------------------------------
-        // remove block
-        // -------------------------------------------------
-        ++m_stat_rm_br_block;
-        m_block_rqst_map.erase(i_br);
-        // -------------------------------------------------
-        // decrement peer inflight count
-        // -------------------------------------------------
-        // TODO
-        return NTRNT_STATUS_OK;
-}
-#endif
-//! ----------------------------------------------------------------------------
-//! \details: rm peer -ie if peer choked or was deleted
-//! \return:  TODO
-//! \param:   TODO
+//! \details: rm all of a peer's requests -ie if peer choked or was deleted.
+//!           Other peers' requests for the same blocks (endgame) are kept.
+//! \return:  NTRNT_STATUS_OK on success
+//! \param:   a_ctx:  peer
+//! \param:   ao_vec: removed requests
 //! ----------------------------------------------------------------------------
 int32_t pickr::rm_ctx(void* a_ctx, block_rqst_vec_t& ao_vec) {
   if (!a_ctx) {
@@ -304,20 +285,26 @@ int32_t pickr::rm_ctx(void* a_ctx, block_rqst_vec_t& ao_vec) {
     return NTRNT_STATUS_ERROR;
   }
   peer* l_p = (peer*)a_ctx;
-  // -------------------------------------------------
-  // rm all block rqsts
-  // -------------------------------------------------
   uint32_t l_cnt = 0;
   auto i_br = m_block_rqst_map.begin();
   while (i_br != m_block_rqst_map.end()) {
-    if (a_ctx == i_br->second.m_ctx) {
-      ++m_stat_rm_br_ctx;
-      ao_vec.push_back(i_br->second);
-      m_block_rqst_map.erase(i_br++);
-      if (l_p->m_num_block_rqst_inflight > 0) {
-        --(l_p->m_num_block_rqst_inflight);
+    block_rqst_list_t& l_list = i_br->second;
+    auto i_r = l_list.begin();
+    while (i_r != l_list.end()) {
+      if (i_r->m_ctx == a_ctx) {
+        ++m_stat_rm_br_ctx;
+        ao_vec.push_back(*i_r);
+        i_r = l_list.erase(i_r);
+        if (l_p->m_num_block_rqst_inflight > 0) {
+          --(l_p->m_num_block_rqst_inflight);
+        }
+        ++l_cnt;
+      } else {
+        ++i_r;
       }
-      ++l_cnt;
+    }
+    if (l_list.empty()) {
+      i_br = m_block_rqst_map.erase(i_br);
     } else {
       ++i_br;
     }
@@ -328,34 +315,37 @@ int32_t pickr::rm_ctx(void* a_ctx, block_rqst_vec_t& ao_vec) {
   return NTRNT_STATUS_OK;
 }
 //! ----------------------------------------------------------------------------
-//! \details: TODO
-//! \return:  TODO
-//! \param:   TODO
+//! \details: rm requests older than NTRNT_SESSION_PEER_INFLIGHT_EXPIRES_MS
+//! \return:  NTRNT_STATUS_OK on success
+//! \param:   ao_vec: removed requests
 //! ----------------------------------------------------------------------------
 int32_t pickr::rm_expired(block_rqst_vec_t& ao_vec) {
-  // -------------------------------------------------
-  // get now
-  // -------------------------------------------------
   uint64_t l_now_ms = get_time_ms();
-  // -------------------------------------------------
-  // rm expired requests (older than N seconds)
-  // -------------------------------------------------
   uint32_t l_cnt = 0;
   auto i_br = m_block_rqst_map.begin();
   while (i_br != m_block_rqst_map.end()) {
-    if (l_now_ms >
-        (i_br->second.m_time_ms + NTRNT_SESSION_PEER_INFLIGHT_EXPIRES_MS)) {
-      peer* l_peer = (peer*)(i_br->second.m_ctx);
-      if (l_peer) {
-        l_peer->stat_add_br_expired(1);
-        if (l_peer->m_num_block_rqst_inflight > 0) {
-          --(l_peer->m_num_block_rqst_inflight);
+    block_rqst_list_t& l_list = i_br->second;
+    auto i_r = l_list.begin();
+    while (i_r != l_list.end()) {
+      if (l_now_ms >
+          (i_r->m_time_ms + NTRNT_SESSION_PEER_INFLIGHT_EXPIRES_MS)) {
+        peer* l_peer = (peer*)(i_r->m_ctx);
+        if (l_peer) {
+          l_peer->stat_add_br_expired(1);
+          if (l_peer->m_num_block_rqst_inflight > 0) {
+            --(l_peer->m_num_block_rqst_inflight);
+          }
         }
+        ++m_stat_rm_br_expired;
+        ao_vec.push_back(*i_r);
+        i_r = l_list.erase(i_r);
+        ++l_cnt;
+      } else {
+        ++i_r;
       }
-      ++m_stat_rm_br_expired;
-      ao_vec.push_back(i_br->second);
-      m_block_rqst_map.erase(i_br++);
-      ++l_cnt;
+    }
+    if (l_list.empty()) {
+      i_br = m_block_rqst_map.erase(i_br);
     } else {
       ++i_br;
     }
@@ -672,17 +662,8 @@ int32_t pickr::get_block_rqsts(block_rqst_vec_t& ao_vec, peer& a_peer,
       l_br.m_ctx = &a_peer;
       l_br.m_idx = l_idx;
       l_br.m_off = i_b * NTRNT_TORRENT_BLOCK_SIZE;
-      l_br.m_len = NTRNT_TORRENT_BLOCK_SIZE;
+      l_br.m_len = block_len(l_idx, i_b);
       l_br.m_time_ms = get_time_ms();
-      // ---------------------------------
-      // adjust length for last block
-      // ---------------------------------
-      if (i_b == (l_bf.get_size() - 1)) {
-        uint32_t l_mod = l_bs.m_len % NTRNT_TORRENT_BLOCK_SIZE;
-        if (l_mod) {
-          l_br.m_len = l_mod;
-        }
-      }
       // ---------------------------------
       // append to output
       // ---------------------------------
@@ -690,19 +671,119 @@ int32_t pickr::get_block_rqsts(block_rqst_vec_t& ao_vec, peer& a_peer,
       // ---------------------------------
       // insert into map for tracking
       // ---------------------------------
-      m_block_rqst_map[l_key] = l_br;
+      m_block_rqst_map[l_key].push_back(l_br);
       ++a_peer.m_num_block_rqst_inflight;
       // ---------------------------------
       // bookeeping
       // ---------------------------------
       --l_max;
       if (l_max <= 0) {
-        goto done;
+        return NTRNT_STATUS_OK;
       }
     }
   }
-done:
+  // -------------------------------------------------
+  // endgame: every missing block is already requested
+  // -double up on the longest outstanding ones
+  // -------------------------------------------------
+  if (in_endgame()) {
+    get_endgame_rqsts(ao_vec, a_peer, a_btfield, l_max);
+  }
   return NTRNT_STATUS_OK;
+}
+//! ----------------------------------------------------------------------------
+//! \details: in endgame when every missing block has at least one request
+//! \return:  true if in endgame
+//! ----------------------------------------------------------------------------
+bool pickr::in_endgame(void) {
+  return (m_blocks_missing > 0) &&
+         (m_block_rqst_map.size() >= m_blocks_missing);
+}
+//! ----------------------------------------------------------------------------
+//! \details: length of block (last block of piece may be short)
+//! \return:  length in bytes
+//! \param:   a_idx: piece, a_blk: block in piece
+//! ----------------------------------------------------------------------------
+uint32_t pickr::block_len(uint32_t a_idx, uint32_t a_blk) {
+  blocks_t& l_bs = *(m_blocks_vec[a_idx]);
+  if (a_blk == (l_bs.m_btfield.get_size() - 1)) {
+    uint32_t l_mod = l_bs.m_len % NTRNT_TORRENT_BLOCK_SIZE;
+    if (l_mod) {
+      return l_mod;
+    }
+  }
+  return NTRNT_TORRENT_BLOCK_SIZE;
+}
+//! ----------------------------------------------------------------------------
+//! \details: endgame -request blocks already outstanding to other peers.
+//!           Oldest outstanding first (most likely stuck), never to a peer
+//!           already asked, at most NTRNT_SESSION_ENDGAME_MAX_RQSTRS peers
+//!           per block.
+//! \return:  number of requests added
+//! \param:   TODO
+//! ----------------------------------------------------------------------------
+uint32_t pickr::get_endgame_rqsts(block_rqst_vec_t& ao_vec, peer& a_peer,
+                                  const btfield& a_btfield, uint32_t a_max) {
+  typedef std::pair<uint64_t, key_t> _cand_t;
+  std::vector<_cand_t> l_cands;
+  for (auto&& i_br : m_block_rqst_map) {
+    const block_rqst_list_t& l_list = i_br.second;
+    if (l_list.size() >= NTRNT_SESSION_ENDGAME_MAX_RQSTRS) {
+      continue;
+    }
+    uint32_t l_idx = (uint32_t)(i_br.first >> 32);
+    if (!a_btfield.test(l_idx)) {
+      continue;
+    }
+    bool l_mine = false;
+    uint64_t l_oldest = UINT64_MAX;
+    for (auto&& i_r : l_list) {
+      if (i_r.m_ctx == (void*)&a_peer) {
+        l_mine = true;
+        break;
+      }
+      l_oldest = std::min(l_oldest, i_r.m_time_ms);
+    }
+    if (l_mine) {
+      continue;
+    }
+    l_cands.push_back(_cand_t(l_oldest, i_br.first));
+  }
+  std::sort(l_cands.begin(), l_cands.end());
+  uint32_t l_added = 0;
+  for (auto&& i_c : l_cands) {
+    if (l_added >= a_max) {
+      break;
+    }
+    uint32_t l_idx = (uint32_t)(i_c.second >> 32);
+    uint32_t l_blk = (uint32_t)(i_c.second & 0xFFFFFFFF);
+    block_rqst_t l_br;
+    l_br.m_ctx = &a_peer;
+    l_br.m_idx = l_idx;
+    l_br.m_off = l_blk * NTRNT_TORRENT_BLOCK_SIZE;
+    l_br.m_len = block_len(l_idx, l_blk);
+    l_br.m_time_ms = get_time_ms();
+    ao_vec.push_back(l_br);
+    m_block_rqst_map[i_c.second].push_back(l_br);
+    ++a_peer.m_num_block_rqst_inflight;
+    ++m_stat_endgame_rqsts;
+    ++l_added;
+  }
+  if (l_added) {
+    m_mode = MODE_ENDGAME;
+  }
+  return l_added;
+}
+//! ----------------------------------------------------------------------------
+//! \details: piece failed hash check -forget its blocks so it is fetched
+//!           again
+//! \return:  none
+//! \param:   a_idx: piece
+//! ----------------------------------------------------------------------------
+void pickr::reset_piece(uint32_t a_idx) {
+  btfield& l_bf = m_blocks_vec[a_idx]->m_btfield;
+  m_blocks_missing += l_bf.get_count();
+  l_bf.clear_all();
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -739,8 +820,9 @@ int32_t pickr::get_piece(peer* a_peer, uint32_t a_idx, uint32_t a_off,
   return NTRNT_STATUS_OK;
 }
 //! ----------------------------------------------------------------------------
-//! \details: TODO
-//! \return:  TODO
+//! \details: block received from peer
+//! \return:  NTRNT_STATUS_OK on success, NTRNT_STATUS_ERROR on bad message
+//!           (caller drops peer)
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 int32_t pickr::recv_piece(peer* a_peer, nbq& a_q, uint32_t a_idx,
@@ -751,12 +833,25 @@ int32_t pickr::recv_piece(peer* a_peer, nbq& a_q, uint32_t a_idx,
     return NTRNT_STATUS_ERROR;
   }
   // -------------------------------------------------
-  // recv
+  // validate index/offset/length from network before
+  // using them -a bad one would index past the piece
+  // table or write over other (verified) pieces
   // -------------------------------------------------
-  bool l_f = false;
+  if (a_idx >= m_blocks_vec.size()) {
+    TRC_ERROR("piece index out of range: %u", a_idx);
+    return NTRNT_STATUS_ERROR;
+  }
+  blocks_t& l_bs = *(m_blocks_vec[a_idx]);
+  uint32_t l_block = a_off / NTRNT_TORRENT_BLOCK_SIZE;
+  if (((a_off % NTRNT_TORRENT_BLOCK_SIZE) != 0) ||
+      (l_block >= l_bs.m_btfield.get_size()) ||
+      (a_len != block_len(a_idx, l_block))) {
+    TRC_ERROR("bad block: [PIECE: %u] [OFF: %u] [LEN: %u]", a_idx, a_off,
+              a_len);
+    return NTRNT_STATUS_ERROR;
+  }
   int32_t l_s;
   bool l_new_piece = false;
-  uint32_t l_block = a_off / NTRNT_TORRENT_BLOCK_SIZE;
   uint64_t l_key = (((uint64_t)a_idx << 32)) | ((uint64_t)(l_block));
   // -------------------------------------------------
   // block accepting/recv strategy is a:
@@ -767,12 +862,10 @@ int32_t pickr::recv_piece(peer* a_peer, nbq& a_q, uint32_t a_idx,
   // block requests.
   // -------------------------------------------------
   // -------------------------------------------------
-  // check if already has block
-  // discard if torrent already has block
+  // discard if already have block (or whole piece,
+  // eg verified from disk at startup)
   // -------------------------------------------------
-  // TODO len check!!!
-  blocks_t& l_pb = *(m_blocks_vec[a_idx]);
-  if (l_pb.m_btfield.test(l_block)) {
+  if (m_pieces.test(a_idx) || l_bs.m_btfield.test(l_block)) {
     a_q.discard(a_len);
   }
   // -------------------------------------------------
@@ -784,33 +877,29 @@ int32_t pickr::recv_piece(peer* a_peer, nbq& a_q, uint32_t a_idx,
       TRC_ERROR("performing torrent write");
       return NTRNT_STATUS_ERROR;
     }
-    // -----------------------------------------
-    // set torrent blocks bitfield
-    // -----------------------------------------
-    // TODO len check!!!
-    blocks_t& l_bs = *(m_blocks_vec[a_idx]);
     l_bs.m_btfield.set(l_block, true);
+    if (m_blocks_missing > 0) {
+      --m_blocks_missing;
+    }
     // -----------------------------------------
-    // check all set
+    // piece complete -validate
     // -----------------------------------------
     if (l_bs.m_btfield.has_all()) {
-      // ---------------------------------
-      // validate
-      // ---------------------------------
-      l_f = validate_piece(a_idx);
-      if (!l_f) {
-        // TODO -should prolly fail differently here
-        TRC_ERROR("validating piece: %u", a_idx);
-        return NTRNT_STATUS_ERROR;
+      if (!validate_piece(a_idx)) {
+        // -----------------------------
+        // bad data from some peer -fetch
+        // the piece again rather than
+        // leaving it stuck forever
+        // -----------------------------
+        TRC_WARN("piece %u failed hash check -re-requesting", a_idx);
+        reset_piece(a_idx);
+      } else {
+        m_pieces.set(a_idx, true);
+        if (m_pieces.has_all()) {
+          m_complete = true;
+        }
+        l_new_piece = true;
       }
-      m_pieces.set(a_idx, true);
-      // ---------------------------------
-      // check is complete
-      // ---------------------------------
-      if (m_pieces.has_all()) {
-        m_complete = true;
-      }
-      l_new_piece = true;
     }
   }
   // -------------------------------------------------
@@ -834,19 +923,29 @@ int32_t pickr::recv_piece(peer* a_peer, nbq& a_q, uint32_t a_idx,
     }
   }
   // -------------------------------------------------
-  // br tracking
-  // only count against peer's inflight if this was
-  // its outstanding request. Late blocks (request
-  // expired, or cleared by a choke) were already
-  // uncounted when the request was dropped.
+  // br tracking -block is no longer missing, so drop
+  // every request for it. Only count against a peer
+  // if it was that peer's outstanding request (late
+  // blocks were uncounted when request was dropped).
+  // Cancel the other peers' (endgame) duplicates.
   // -------------------------------------------------
   auto i_br = m_block_rqst_map.find(l_key);
-  if ((i_br != m_block_rqst_map.end()) &&
-      (i_br->second.m_ctx == (void*)a_peer)) {
-    m_block_rqst_map.erase(i_br);
-    if (a_peer->m_num_block_rqst_inflight > 0) {
-      --(a_peer->m_num_block_rqst_inflight);
+  if (i_br != m_block_rqst_map.end()) {
+    for (auto&& i_r : i_br->second) {
+      peer* l_rp = (peer*)i_r.m_ctx;
+      if (!l_rp) {
+        continue;
+      }
+      if (l_rp->m_num_block_rqst_inflight > 0) {
+        --(l_rp->m_num_block_rqst_inflight);
+      }
+      if ((l_rp != a_peer) && (l_rp->get_state() == peer::STATE_CONNECTED)) {
+        l_s = l_rp->btp_send_cancel(i_r.m_idx, i_r.m_off, i_r.m_len);
+        UNUSED(l_s);
+        ++m_stat_cancels;
+      }
     }
+    m_block_rqst_map.erase(i_br);
   }
   a_peer->m_rqst_window.on_block();
   // -------------------------------------------------

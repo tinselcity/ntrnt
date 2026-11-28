@@ -18,6 +18,18 @@ endif()
 set(CMAKE_C_FLAGS "-std=c99")
 set(CMAKE_CXX_FLAGS "-Wall -Weffc++ -Wcast-qual -Werror -std=c++11")
 # ------------------------------------------------------------------------------
+# brew support (eg openssl via support/sha1.h) -SYSTEM to keep 3rd party
+# header warnings out of -Werror
+# ------------------------------------------------------------------------------
+include_directories(SYSTEM
+    /usr/local/opt/openssl/include
+    /usr/local/opt/miniupnpc/include
+    /usr/local/opt/rapidjson/include
+    /opt/homebrew/opt/openssl/include
+    /opt/homebrew/opt/miniupnpc/include
+    /opt/homebrew/opt/rapidjson/include
+)
+# ------------------------------------------------------------------------------
 # include directories
 # ------------------------------------------------------------------------------
 include_directories(
