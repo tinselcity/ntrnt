@@ -151,6 +151,7 @@ peer::peer(peer_from_t a_from, session& a_session, peer_mgr& a_peer_mgr,
       m_state(STATE_NONE),
       m_error(ERROR_NONE),
       m_num_block_rqst_inflight(0),
+      m_rqst_window(),
       m_sas(a_sas),
       m_host("__na__"),
       m_in_q(_PEER_INQ_BSIZE),
@@ -379,6 +380,7 @@ void peer::reset(void) {
   // -------------------------------------------------
   m_state = STATE_NONE;
   m_num_block_rqst_inflight = 0;
+  m_rqst_window.reset();
   // -------------------------------------------------
   // reset queues
   // -------------------------------------------------

@@ -11,6 +11,10 @@
 // ---------------------------------------------------------
 // c++ std
 // ---------------------------------------------------------
+#include <array>
+#include <deque>
+#include <list>
+#include <map>
 #include <queue>
 #include <string>
 #include <vector>
@@ -20,6 +24,7 @@
 #ifndef DHT_MAX_BLACKLISTED
 #define DHT_MAX_BLACKLISTED 10
 #endif
+#define _DHSCO_SEARCH_NODES 14
 //! ----------------------------------------------------------------------------
 //! enum
 //! ----------------------------------------------------------------------------
@@ -53,13 +58,66 @@ namespace ns_ntrnt {
 //! fwd decl's
 //! ----------------------------------------------------------------------------
 typedef struct _bucket bucket_t;
-typedef struct _storage storage_t;
-typedef struct _search_node search_node_t;
-typedef struct _search search_t;
 typedef struct _node node_t;
 typedef struct sockaddr_storage sas_t;
 typedef std::queue<sas_t> sas_queue_t;
-typedef std::vector<sas_t> sas_vector_t;
+typedef std::deque<sas_t> sas_deque_t;
+//! ----------------------------------------------------------------------------
+//! types
+//! ----------------------------------------------------------------------------
+// 160-bit dht id -std::array compares lexicographically (same as memcmp)
+typedef std::array<uint8_t, 20> dht_id_t;
+//! ----------------------------------------------------------------------------
+//! \struct: peer_t
+//! ----------------------------------------------------------------------------
+typedef struct _peer {
+  time_t m_time;
+  uint8_t m_ip[16];
+  uint16_t m_len;
+  uint16_t m_port;
+} peer_t;
+typedef std::vector<peer_t> peer_vector_t;
+// stored peer addresses keyed by info hash
+typedef std::map<dht_id_t, peer_vector_t> storage_map_t;
+//! ----------------------------------------------------------------------------
+//! \struct: search_node_t
+//! ----------------------------------------------------------------------------
+typedef struct _search_node {
+  uint8_t m_id[20];
+  struct sockaddr_storage m_ss;
+  int m_sslen;
+  // the time of the last unanswered request
+  time_t m_request_time;
+  // the time of the last reply
+  time_t m_reply_time;
+  int m_pinged;
+  uint8_t m_token[40];
+  int m_token_len;
+  // whether we have received a reply
+  int m_replied;
+  // whether they acked our announcement
+  int m_acked;
+} search_node_t;
+//! ----------------------------------------------------------------------------
+//! \struct: search_t
+//! When performing a search, we search for up to _DHSCO_SEARCH_NODES closest
+//! nodes to the destination, and use the additional ones to backtrack if any
+//! of the target 8 turn out to be dead.
+//! ----------------------------------------------------------------------------
+typedef struct _search {
+  uint16_t m_tid;
+  int m_af;
+  // the time of the last search_step
+  time_t m_step_time;
+  uint8_t m_id[20];
+  // 0 for pure searches
+  uint16_t m_port;
+  int m_done;
+  search_node_t m_nodes[_DHSCO_SEARCH_NODES];
+  int m_num_nodes;
+} search_t;
+// std::list: element addresses stay stable across insert/erase
+typedef std::list<search_t> search_list_t;
 //! ----------------------------------------------------------------------------
 //! prototypes
 //! ----------------------------------------------------------------------------
@@ -114,6 +172,7 @@ class dhsco {
   void expire_buckets(bucket_t* a_bucket);
   void expire_storage(void);
   void expire_searches(dht_callback_t* a_cb, void* a_ctx);
+  search_t* new_search(void);
   int upkeep_buckets(int a_family);
   int upkeep_neighborhood(int a_family);
   int send_cached_ping(bucket_t* a_bucket);
@@ -130,7 +189,8 @@ class dhsco {
                        const uint8_t* a_tid, int a_tid_len,
                        const uint8_t* nodes, int nodes_len,
                        const uint8_t* nodes6, int nodes6_len, int af,
-                       storage_t* st, const uint8_t* token, int token_len);
+                       const peer_vector_t* a_peers, const uint8_t* token,
+                       int token_len);
   int send_announce_peer(const struct sockaddr* a_sa, int a_sa_len,
                          uint8_t* a_tid, int a_tid_len, uint8_t* a_infohash,
                          uint16_t a_port, uint8_t* a_token, int a_token_len,
@@ -161,11 +221,15 @@ class dhsco {
   int split_bucket_helper(bucket_t* a_b, node_t** ao_nodes_return);
   int send_closest_nodes(const struct sockaddr* a_sa, int a_sa_len,
                          const uint8_t* a_tid, int a_tid_len, const uint8_t* id,
-                         int want, int af, storage_t* st, const uint8_t* token,
-                         int token_len);
+                         int want, int af, const peer_vector_t* a_peers,
+                         const uint8_t* token, int token_len);
   int store(const uint8_t* id, const struct sockaddr* a_sa, uint16_t port);
   void blacklist_node(const uint8_t* a_id, const struct sockaddr* a_sa,
                       int a_sa_len);
+  // -------------------------------------------------
+  // whitebox test access
+  // -------------------------------------------------
+  friend struct dhsco_test_access;
   // -------------------------------------------------
   // disallow copy/assign
   // -------------------------------------------------
@@ -181,10 +245,8 @@ class dhsco {
   int m_dht_socket6;
   bucket_t* m_buckets;
   bucket_t* m_buckets6;
-  storage_t* m_storage;
-  search_t* m_searches;
-  uint32_t m_num_storage;
-  uint32_t m_num_searches;
+  storage_map_t m_storage;
+  search_list_t m_searches;
   struct timeval m_now;
   time_t m_bucket_grow_time;
   time_t m_bucket6_grow_time;
@@ -197,7 +259,8 @@ class dhsco {
   uint8_t m_old_secret[8];
   time_t m_rotate_secrets_time;
   time_t m_expire_data_time;
-  sas_vector_t m_blocklist;
+  // fifo of last DHT_MAX_BLACKLISTED misbehaving addresses
+  sas_deque_t m_blocklist;
   sas_queue_t m_bootstrap_nodes;
 };
 }  // namespace ns_ntrnt

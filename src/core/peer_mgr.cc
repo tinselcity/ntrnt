@@ -532,6 +532,7 @@ int32_t peer_mgr::connect_peers(void) {
                             l_p.m_stat_bytes_recv_last) *
                    (1000.0 / (double)(NTRNT_SESSION_T_CONNECT_PEERS_MS)));
     l_p.m_stat_bytes_recv_last = l_p.m_stat_bytes_recv;
+    l_p.m_rqst_window.sample(l_p.m_stat_bytes_recv_per_s);
     l_p.m_stat_bytes_sent_per_s =
         (uint64_t)((double)(l_p.m_stat_bytes_sent -
                             l_p.m_stat_bytes_sent_last) *

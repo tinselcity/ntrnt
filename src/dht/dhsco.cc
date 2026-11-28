@@ -27,6 +27,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <algorithm>
+#include <memory>
 //! ----------------------------------------------------------------------------
 //! constants
 //! ----------------------------------------------------------------------------
@@ -34,6 +36,7 @@
 #define _DHSCO_MSG_CONFIRM 0
 #endif
 #define _DHSCO_TOKEN_SIZE 8
+#define _DHSCO_SECRET_SIZE 8
 // max number of peers store for given hash.
 #define _DHSCO_MAX_PEERS 2048
 // max number of hashes willing to track.
@@ -46,7 +49,6 @@
 #define _DHSCO_INFLIGHT_QUERIES 4
 // retransmit timeout when performing searches.
 #define _DHSCO_SEARCH_RETRANSMIT 10
-#define _DHSCO_SEARCH_NODES 14
 #define _DHSCO_MAX_TOKEN_BUCKET_TOKENS 400
 // ---------------------------------------------------------
 // masks
@@ -65,8 +67,6 @@
 //! ----------------------------------------------------------------------------
 //! macros
 //! ----------------------------------------------------------------------------
-#define MAX(x, y) ((x) >= (y) ? (x) : (y))
-#define MIN(x, y) ((x) <= (y) ? (x) : (y))
 #define CHECK(offset, delta, size)        \
   if (delta < 0 || offset + delta > size) \
   goto fail
@@ -131,63 +131,6 @@ typedef struct _bucket {
   int m_cached_len;
   struct _bucket* m_next;
 } bucket_t;
-//! ----------------------------------------------------------------------------
-//! \struct: search_node_t
-//! ----------------------------------------------------------------------------
-typedef struct _search_node {
-  uint8_t m_id[20];
-  struct sockaddr_storage m_ss;
-  int m_sslen;
-  time_t m_request_time;
-  // the time of the last unanswered request
-  time_t m_reply_time;
-  // the time of the last reply
-  int m_pinged;
-  uint8_t m_token[40];
-  int m_token_len;
-  int m_replied;
-  // whether we have received a reply
-  int m_acked;
-  // whether they acked our announcement
-} search_node_t;
-//! ----------------------------------------------------------------------------
-//! \struct: search_t
-//! When performing a search, we search for up to _DHSCO_SEARCH_NODES closest nodes
-//! to the destination, and use the additional ones to backtrack if any of
-//! the target 8 turn out to be dead.
-//! ----------------------------------------------------------------------------
-typedef struct _search {
-  uint16_t m_tid;
-  int m_af;
-  time_t m_step_time;
-  // the time of the last search_step
-  uint8_t m_id[20];
-  uint16_t m_port;
-  // 0 for pure m_searches
-  int m_done;
-  search_node_t m_nodes[_DHSCO_SEARCH_NODES];
-  int m_num_nodes;
-  struct _search* m_next;
-} search_t;
-//! ----------------------------------------------------------------------------
-//! \struct: peer_t
-//! ----------------------------------------------------------------------------
-typedef struct _peer {
-  time_t m_time;
-  uint8_t m_ip[16];
-  uint16_t m_len;
-  uint16_t m_port;
-} peer_t;
-//! ----------------------------------------------------------------------------
-//! \struct: storage_t
-//! ----------------------------------------------------------------------------
-typedef struct _storage {
-  uint8_t m_id[20];
-  int m_num_peers;
-  int m_max_peers;
-  peer_t* m_peers;
-  struct _storage* m_next;
-} storage_t;
 //! ----------------------------------------------------------------------------
 //! \struct: parsed_message_t
 //! ----------------------------------------------------------------------------
@@ -473,7 +416,7 @@ static int _parse_message(const uint8_t* a_buf, int a_buf_len,
   // -------------------------------------------------
   // TODO
   // -------------------------------------------------
-  if (memmem(a_buf, a_buf_len, "1:q9:_find_node", 14)) {
+  if (memmem(a_buf, a_buf_len, "1:q9:find_node", 14)) {
     return MSG_TYPE_FIND_NODE;
   }
   // -------------------------------------------------
@@ -674,7 +617,7 @@ static node_t* _random_node(bucket_t* a_b) {
 static int _bucket_middle(bucket_t* a_b, uint8_t* a_id_return) {
   int l_bit1 = _lowbit(a_b->m_first);
   int l_bit2 = a_b->m_next ? _lowbit(a_b->m_next->m_first) : -1;
-  int l_bit = MAX(l_bit1, l_bit2) + 1;
+  int l_bit = std::max(l_bit1, l_bit2) + 1;
   if (l_bit >= 160) {
     return NTRNT_STATUS_ERROR;
   }
@@ -690,7 +633,7 @@ static int _bucket_middle(bucket_t* a_b, uint8_t* a_id_return) {
 static void _bucket_random(bucket_t* a_b, uint8_t* a_id_return) {
   int l_bit1 = _lowbit(a_b->m_first);
   int l_bit2 = a_b->m_next ? _lowbit(a_b->m_next->m_first) : -1;
-  int l_bit = MAX(l_bit1, l_bit2) + 1;
+  int l_bit = std::max(l_bit1, l_bit2) + 1;
   if (l_bit >= 160) {
     memcpy(a_id_return, a_b->m_first, 20);
   }
@@ -815,19 +758,27 @@ static int _buffer_closest_nodes(uint8_t* a_nodes, int a_num_nodes,
   return a_num_nodes;
 }
 //! ----------------------------------------------------------------------------
-//! \details: storage_t stores all stored peer addresses for a given info hash.
-//! \return:  TODO
+//! \details: convert raw 20 byte id to dht_id_t
+//! \return:  id
+//! \param:   a_id: 20 bytes
+//! ----------------------------------------------------------------------------
+static dht_id_t _to_id(const uint8_t* a_id) {
+  dht_id_t l_id;
+  memcpy(l_id.data(), a_id, l_id.size());
+  return l_id;
+}
+//! ----------------------------------------------------------------------------
+//! \details: storage holds all stored peer addresses for a given info hash.
+//! \return:  peers for info hash or nullptr
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
-static storage_t* _find_storage(const uint8_t* a_id, storage_t* a_storage) {
-  storage_t* i_st = a_storage;
-  while (i_st) {
-    if (_id_cmp(a_id, i_st->m_id) == 0) {
-      break;
-    }
-    i_st = i_st->m_next;
+static const peer_vector_t* _find_storage(const uint8_t* a_id,
+                                          const storage_map_t& a_storage) {
+  storage_map_t::const_iterator i_st = a_storage.find(_to_id(a_id));
+  if (i_st == a_storage.end()) {
+    return nullptr;
   }
-  return i_st;
+  return &(i_st->second);
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -841,55 +792,6 @@ static void _flush_search_node(search_node_t* a_sn, search_t* a_sr) {
     a_sr->m_nodes[j] = a_sr->m_nodes[j + 1];
   }
   --a_sr->m_num_nodes;
-}
-//! ----------------------------------------------------------------------------
-//! \details: TODO
-//! \return:  TODO
-//! \param:   TODO
-//! ----------------------------------------------------------------------------
-static search_t* _new_search(search_t** ao_searches, uint32_t& ao_num_searches,
-                             const struct timeval& a_now) {
-  search_t* l_sr_oldest = NULL;
-  // -------------------------------------------------
-  // Find the l_sr_oldest done search
-  // -------------------------------------------------
-  search_t* l_sr = *ao_searches;
-  while (l_sr) {
-    if (l_sr->m_done &&
-        (l_sr_oldest == NULL || l_sr_oldest->m_step_time > l_sr->m_step_time)) {
-      l_sr_oldest = l_sr;
-    }
-    l_sr = l_sr->m_next;
-  }
-  // -------------------------------------------------
-  // The l_sr_oldest slot is expired.
-  // -------------------------------------------------
-  if (l_sr_oldest &&
-      l_sr_oldest->m_step_time < a_now.tv_sec - _DHSCO_SEARCH_EXPIRE_TIME) {
-    return l_sr_oldest;
-  }
-  // -------------------------------------------------
-  // Allocate a new slot.
-  // -------------------------------------------------
-  if (ao_num_searches < _DHSCO_MAX_SEARCHES) {
-    l_sr = (search_t*)calloc(1, sizeof(search_t));
-    if (l_sr != NULL) {
-      l_sr->m_next = *ao_searches;
-      *ao_searches = l_sr;
-      ++ao_num_searches;
-      return l_sr;
-    }
-  }
-  // -------------------------------------------------
-  // Return oldest slot if done.
-  // -------------------------------------------------
-  if (l_sr_oldest && l_sr_oldest->m_done) {
-    return l_sr_oldest;
-  }
-  // -------------------------------------------------
-  // No available slots found, return NULL.
-  // -------------------------------------------------
-  return NULL;
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -914,8 +816,9 @@ static void _make_token(const struct sockaddr* a_sa, const uint8_t* a_secret,
   } else {
     abort();
   }
+  // secret is 8 bytes (sizeof(a_secret) would be the pointer size)
   g_dhsco_hash_cb(ao_token_return, _DHSCO_TOKEN_SIZE, a_secret,
-                  sizeof(a_secret), l_ip, l_iplen, (uint8_t*)&l_port, 2);
+                  _DHSCO_SECRET_SIZE, l_ip, l_iplen, (uint8_t*)&l_port, 2);
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -923,7 +826,8 @@ static void _make_token(const struct sockaddr* a_sa, const uint8_t* a_secret,
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 static int _token_match(const uint8_t* token, int token_len,
-                        const struct sockaddr* a_sa, const uint8_t* a_secret) {
+                        const struct sockaddr* a_sa, const uint8_t* a_secret,
+                        const uint8_t* a_old_secret) {
   uint8_t t[_DHSCO_TOKEN_SIZE];
   if (token_len != _DHSCO_TOKEN_SIZE) {
     return 0;
@@ -932,7 +836,8 @@ static int _token_match(const uint8_t* token, int token_len,
   if (memcmp(t, token, _DHSCO_TOKEN_SIZE) == 0) {
     return 1;
   }
-  _make_token(a_sa, a_secret, t);
+  // accept tokens issued before the last secret rotation
+  _make_token(a_sa, a_old_secret, t);
   if (memcmp(t, token, _DHSCO_TOKEN_SIZE) == 0) {
     return 1;
   }
@@ -946,15 +851,14 @@ static int _token_match(const uint8_t* token, int token_len,
 //! \return:  TODO
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
-static search_t* _find_search(uint16_t a_tid, int a_af, search_t* a_searches) {
-  search_t* l_sr = a_searches;
-  while (l_sr) {
-    if ((l_sr->m_tid == a_tid) && (l_sr->m_af == a_af)) {
-      return l_sr;
+static search_t* _find_search(uint16_t a_tid, int a_af,
+                              search_list_t& a_searches) {
+  for (auto&& i_sr : a_searches) {
+    if ((i_sr.m_tid == a_tid) && (i_sr.m_af == a_af)) {
+      return &i_sr;
     }
-    l_sr = l_sr->m_next;
   }
-  return NULL;
+  return nullptr;
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -964,8 +868,8 @@ static search_t* _find_search(uint16_t a_tid, int a_af, search_t* a_searches) {
 int dhsco::send_closest_nodes(const struct sockaddr* a_sa, int a_sa_len,
                               const uint8_t* a_tid, int a_tid_len,
                               const uint8_t* a_id, int a_want, int a_af,
-                              storage_t* a_st, const uint8_t* a_token,
-                              int a_token_len) {
+                              const peer_vector_t* a_peers,
+                              const uint8_t* a_token, int a_token_len) {
   uint8_t l_nodes[8 * 26];
   uint8_t l_nodes6[8 * 38];
   int l_num_nodes = 0;
@@ -1009,7 +913,7 @@ int dhsco::send_closest_nodes(const struct sockaddr* a_sa, int a_sa_len,
   //TRC_DEBUG("  (%d+%d l_nodes.)", l_num_nodes, l_num_nodes6);
   return send_nodes_peers(a_sa, a_sa_len, a_tid, a_tid_len, l_nodes,
                           l_num_nodes * 26, l_nodes6, l_num_nodes6 * 38, a_af,
-                          a_st, a_token, a_token_len);
+                          a_peers, a_token, a_token_len);
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -1160,19 +1064,17 @@ void dhsco::expire_buckets(bucket_t* a_bucket) {
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 void dhsco::expire_storage(void) {
-  storage_t* l_st = m_storage;
-  storage_t* l_prev = NULL;
-  while (l_st) {
+  storage_map_t::iterator i_st = m_storage.begin();
+  while (i_st != m_storage.end()) {
     // -----------------------------------------
-    // clean peers
+    // clean peers (swap with last and pop)
     // -----------------------------------------
-    int i_p = 0;
-    while (i_p < l_st->m_num_peers) {
-      if (l_st->m_peers[i_p].m_time < m_now.tv_sec - 32 * 60) {
-        if (i_p != l_st->m_num_peers - 1) {
-          l_st->m_peers[i_p] = l_st->m_peers[l_st->m_num_peers - 1];
-        }
-        --(l_st->m_num_peers);
+    peer_vector_t& l_peers = i_st->second;
+    size_t i_p = 0;
+    while (i_p < l_peers.size()) {
+      if (l_peers[i_p].m_time < m_now.tv_sec - 32 * 60) {
+        l_peers[i_p] = l_peers.back();
+        l_peers.pop_back();
       } else {
         ++i_p;
       }
@@ -1180,29 +1082,10 @@ void dhsco::expire_storage(void) {
     // -----------------------------------------
     // storage empty -delete...
     // -----------------------------------------
-    if (l_st->m_num_peers == 0) {
-      free(l_st->m_peers);
-      if (l_prev) {
-        l_prev->m_next = l_st->m_next;
-      } else {
-        m_storage = l_st->m_next;
-      }
-      free(l_st);
-      if (l_prev) {
-        l_st = l_prev->m_next;
-      } else {
-        l_st = m_storage;
-      }
-      if (m_num_storage > 0) {
-        --m_num_storage;
-      }
-    }
-    // -----------------------------------------
-    // loop to next
-    // -----------------------------------------
-    else {
-      l_prev = l_st;
-      l_st = l_st->m_next;
+    if (l_peers.empty()) {
+      i_st = m_storage.erase(i_st);
+    } else {
+      ++i_st;
     }
   }
 }
@@ -1212,29 +1095,56 @@ void dhsco::expire_storage(void) {
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 void dhsco::expire_searches(dht_callback_t* a_cb, void* a_ctx) {
-  search_t* l_sr = m_searches;
-  search_t* l_prev = NULL;
-  while (l_sr) {
-    search_t* l_next = l_sr->m_next;
-    if (l_sr->m_step_time < m_now.tv_sec - _DHSCO_SEARCH_EXPIRE_TIME) {
-      if (l_prev) {
-        l_prev->m_next = l_next;
-      } else {
-        m_searches = l_next;
-      }
-      --m_num_searches;
-      if (!l_sr->m_done && a_cb) {
+  search_list_t::iterator i_sr = m_searches.begin();
+  while (i_sr != m_searches.end()) {
+    if (i_sr->m_step_time < m_now.tv_sec - _DHSCO_SEARCH_EXPIRE_TIME) {
+      if (!i_sr->m_done && a_cb) {
         (*a_cb)(a_ctx,
-                l_sr->m_af == AF_INET ? DHT_EVENT_SEARCH_DONE
+                i_sr->m_af == AF_INET ? DHT_EVENT_SEARCH_DONE
                                       : DHT_EVENT_SEARCH_DONE6,
-                l_sr->m_id, NULL, 0);
+                i_sr->m_id, NULL, 0);
       }
-      free(l_sr);
+      i_sr = m_searches.erase(i_sr);
     } else {
-      l_prev = l_sr;
+      ++i_sr;
     }
-    l_sr = l_next;
   }
+}
+//! ----------------------------------------------------------------------------
+//! \details: get a search slot -reuse oldest expired done search, else
+//!           allocate new, else reuse oldest done search.
+//! \return:  search or nullptr if no slots available.
+//! \param:   TODO
+//! ----------------------------------------------------------------------------
+search_t* dhsco::new_search(void) {
+  search_t* l_sr_oldest = nullptr;
+  // -------------------------------------------------
+  // Find the oldest done search
+  // -------------------------------------------------
+  for (auto&& i_sr : m_searches) {
+    if (i_sr.m_done && (l_sr_oldest == nullptr ||
+                        l_sr_oldest->m_step_time > i_sr.m_step_time)) {
+      l_sr_oldest = &i_sr;
+    }
+  }
+  // -------------------------------------------------
+  // The oldest slot is expired.
+  // -------------------------------------------------
+  if (l_sr_oldest &&
+      l_sr_oldest->m_step_time < m_now.tv_sec - _DHSCO_SEARCH_EXPIRE_TIME) {
+    return l_sr_oldest;
+  }
+  // -------------------------------------------------
+  // Allocate a new (zeroed) slot.
+  // -------------------------------------------------
+  if (m_searches.size() < _DHSCO_MAX_SEARCHES) {
+    m_searches.push_front(search_t());
+    return &m_searches.front();
+  }
+  // -------------------------------------------------
+  // Return oldest slot if done.
+  // -------------------------------------------------
+  return l_sr_oldest;
 }
 //! ----------------------------------------------------------------------------
 //! \details: TODO
@@ -1262,63 +1172,38 @@ int dhsco::store(const uint8_t* a_id, const struct sockaddr* a_sa,
   // -------------------------------------------------
   // find storage for id
   // -------------------------------------------------
-  storage_t* i_st = nullptr;
-  i_st = _find_storage(a_id, m_storage);
-  if (i_st == NULL) {
-    if (m_num_storage >= _DHSCO_MAX_HASHES) {
+  dht_id_t l_id = _to_id(a_id);
+  storage_map_t::iterator i_st = m_storage.find(l_id);
+  if (i_st == m_storage.end()) {
+    if (m_storage.size() >= _DHSCO_MAX_HASHES) {
       return NTRNT_STATUS_ERROR;
     }
-    i_st = (storage_t*)calloc(1, sizeof(storage_t));
-    if (i_st == NULL) {
-      return NTRNT_STATUS_ERROR;
-    }
-    memcpy(i_st->m_id, a_id, 20);
-    i_st->m_next = m_storage;
-    m_storage = i_st;
-    m_num_storage++;
+    i_st = m_storage.insert(std::make_pair(l_id, peer_vector_t())).first;
   }
-  // -------------------------------------------------
-  // find peer location
-  // -------------------------------------------------
-  int i;
-  for (i = 0; i < i_st->m_num_peers; ++i) {
-    if ((i_st->m_peers[i].m_port == a_port) &&
-        (i_st->m_peers[i].m_len == l_len) &&
-        (memcmp(i_st->m_peers[i].m_ip, l_ip, l_len) == 0)) {
-      break;
-    }
-  }
+  peer_vector_t& l_peers = i_st->second;
   // -------------------------------------------------
   // if already there, only need to refresh
   // -------------------------------------------------
-  if (i < i_st->m_num_peers) {
-    i_st->m_peers[i].m_time = m_now.tv_sec;
-    return 0;
-  }
-  // -------------------------------------------------
-  // need to expand array.
-  // -------------------------------------------------
-  if (i >= i_st->m_max_peers) {
-    peer_t* l_new_peers;
-    int l_num;
-    if (i_st->m_max_peers >= _DHSCO_MAX_PEERS) {
+  for (auto&& i_p : l_peers) {
+    if ((i_p.m_port == a_port) && (i_p.m_len == l_len) &&
+        (memcmp(i_p.m_ip, l_ip, l_len) == 0)) {
+      i_p.m_time = m_now.tv_sec;
       return 0;
     }
-    l_num = i_st->m_max_peers == 0 ? 2 : 2 * i_st->m_max_peers;
-    l_num = MIN(l_num, _DHSCO_MAX_PEERS);
-    l_new_peers = (peer_t*)realloc(i_st->m_peers, l_num * sizeof(peer_t));
-    if (l_new_peers == NULL) {
-      return NTRNT_STATUS_ERROR;
-    }
-    i_st->m_peers = l_new_peers;
-    i_st->m_max_peers = l_num;
   }
-  peer_t* i_p;
-  i_p = &i_st->m_peers[i_st->m_num_peers++];
-  i_p->m_time = m_now.tv_sec;
-  i_p->m_len = l_len;
-  memcpy(i_p->m_ip, l_ip, l_len);
-  i_p->m_port = a_port;
+  // -------------------------------------------------
+  // full
+  // -------------------------------------------------
+  if (l_peers.size() >= _DHSCO_MAX_PEERS) {
+    return 0;
+  }
+  peer_t l_p;
+  memset(&l_p, 0, sizeof(l_p));
+  l_p.m_time = m_now.tv_sec;
+  l_p.m_len = l_len;
+  memcpy(l_p.m_ip, l_ip, l_len);
+  l_p.m_port = a_port;
+  l_peers.push_back(l_p);
   return 1;
 }
 //! ----------------------------------------------------------------------------
@@ -1330,7 +1215,6 @@ int dhsco::store(const uint8_t* a_id, const struct sockaddr* a_sa,
 void dhsco::blacklist_node(const uint8_t* a_id, const struct sockaddr* a_sa,
                            int a_sa_len) {
   node_t* l_n = nullptr;
-  search_t* l_sr = nullptr;
   bucket_t* l_buckets;
   TRC_DEBUG("Blacklisting broken node.");
   if (!a_id) {
@@ -1351,14 +1235,12 @@ void dhsco::blacklist_node(const uint8_t* a_id, const struct sockaddr* a_sa,
   // -------------------------------------------------
   // Discard it from any m_searches in progress.
   // -------------------------------------------------
-  l_sr = m_searches;
-  while (l_sr) {
-    for (int i_n = 0; i_n < l_sr->m_num_nodes; ++i_n) {
-      if (_id_cmp(l_sr->m_nodes[i_n].m_id, a_id) == 0) {
-        _flush_search_node(&l_sr->m_nodes[i_n], l_sr);
+  for (auto&& i_sr : m_searches) {
+    for (int i_n = 0; i_n < i_sr.m_num_nodes; ++i_n) {
+      if (_id_cmp(i_sr.m_nodes[i_n].m_id, a_id) == 0) {
+        _flush_search_node(&i_sr.m_nodes[i_n], &i_sr);
       }
     }
-    l_sr = l_sr->m_next;
   }
   // -------------------------------------------------
   // ensure don't hear from it again.
@@ -1367,6 +1249,9 @@ block_address:
   sockaddr_storage l_sas;
   memcpy(&l_sas, a_sa, a_sa_len);
   m_blocklist.push_back(l_sas);
+  while (m_blocklist.size() > DHT_MAX_BLACKLISTED) {
+    m_blocklist.pop_front();
+  }
 }
 //! ----------------------------------------------------------------------------
 //! \details: Rate control for requests we receive.
@@ -1375,8 +1260,9 @@ block_address:
 //! ----------------------------------------------------------------------------
 bool dhsco::rate_limit(void) {
   if (m_token_bucket_tokens == 0) {
-    m_token_bucket_tokens = MIN(_DHSCO_MAX_TOKEN_BUCKET_TOKENS,
-                                100 * (m_now.tv_sec - m_token_bucket_time));
+    m_token_bucket_tokens =
+        (int)std::min<time_t>(_DHSCO_MAX_TOKEN_BUCKET_TOKENS,
+                              100 * (m_now.tv_sec - m_token_bucket_time));
     m_token_bucket_time = m_now.tv_sec;
   }
   if (m_token_bucket_tokens == 0) {
@@ -1503,8 +1389,8 @@ int dhsco::send_nodes_peers(const struct sockaddr* a_sa, int a_sa_len,
                             const uint8_t* a_tid, int a_tid_len,
                             const uint8_t* a_nodes, int a_nodes_len,
                             const uint8_t* a_nodes6, int a_nodes6_len, int a_af,
-                            storage_t* a_st, const uint8_t* a_token,
-                            int a_token_len) {
+                            const peer_vector_t* a_peers,
+                            const uint8_t* a_token, int a_token_len) {
   char l_buf[2048];
   int i = 0;
   int l_s;
@@ -1536,24 +1422,26 @@ int dhsco::send_nodes_peers(const struct sockaddr* a_sa, int a_sa_len,
   // To ensure fit within 1024 octets limit to 50
   // peers.
   // -------------------------------------------------
-  if (a_st && a_st->m_num_peers > 0) {
+  if (a_peers && !a_peers->empty()) {
+    const peer_vector_t& l_peers = *a_peers;
+    const int l_num_peers = (int)l_peers.size();
     len = a_af == AF_INET ? 4 : 16;
-    j0 = random() % a_st->m_num_peers;
+    j0 = random() % l_num_peers;
     j = j0;
     k = 0;
     l_s = snprintf(l_buf + i, 2048 - i, "6:valuesl");
     INC(i, l_s, 2048);
     do {
-      if (a_st->m_peers[j].m_len == len) {
+      if (l_peers[j].m_len == len) {
         uint16_t swapped;
-        swapped = htons(a_st->m_peers[j].m_port);
+        swapped = htons(l_peers[j].m_port);
         l_s = snprintf(l_buf + i, 2048 - i, "%d:", len + 2);
         INC(i, l_s, 2048);
-        COPY(l_buf, i, a_st->m_peers[j].m_ip, len, 2048);
+        COPY(l_buf, i, l_peers[j].m_ip, len, 2048);
         COPY(l_buf, i, &swapped, 2, 2048);
         k++;
       }
-      j = (j + 1) % a_st->m_num_peers;
+      j = (j + 1) % l_num_peers;
     } while (j != j0 && k < 50);
     l_s = snprintf(l_buf + i, 2048 - i, "e");
     INC(i, l_s, 2048);
@@ -1634,7 +1522,7 @@ int dhsco::upkeep_buckets(int a_family) {
     // -----------------------------------------
     // 10 minutes for an 8-node bucket
     // -----------------------------------------
-    int to = MAX(600 / (i_b->m_max_count / 8), 30);
+    int to = std::max(600 / (i_b->m_max_count / 8), 30);
     bucket_t* i_q;
     if (i_b->m_time >= m_now.tv_sec - to) {
       i_b = i_b->m_next;
@@ -1701,7 +1589,7 @@ int dhsco::upkeep_buckets(int a_family) {
     // -----------------------------------------
     // sending find for nodes
     // -----------------------------------------
-    TRC_DEBUG("Sending _find_node for%s bucket maintenance.",
+    TRC_DEBUG("Sending find_node for%s bucket maintenance.",
               a_family == AF_INET6 ? " IPv6" : "");
     // -----------------------------------------
     // create tid
@@ -1776,7 +1664,7 @@ int dhsco::upkeep_neighborhood(int a_family) {
   l_n = _random_node(i_q);
   if (l_n) {
     uint8_t l_tid[4];
-    //TRC_DEBUG("Sending _find_node for%s neighborhood maintenance.",
+    //TRC_DEBUG("Sending find_node for%s neighborhood maintenance.",
     //          a_family == AF_INET6 ? " IPv6" : "");
     _make_tid(l_tid, "fn", 0);
     send_find_node((struct sockaddr*)&(l_n->m_ss), l_n->m_sslen, l_tid, 4, l_id,
@@ -1869,14 +1757,13 @@ int dhsco::search_send_get_peers(search_t* a_sr, search_node_t* a_n) {
 //! ----------------------------------------------------------------------------
 void dhsco::add_search_node(const uint8_t* a_id, const struct sockaddr* a_sa,
                             int a_sa_len) {
-  search_t* l_sr;
-  for (l_sr = m_searches; l_sr; l_sr = l_sr->m_next) {
-    if (l_sr->m_af == a_sa->sa_family &&
-        l_sr->m_num_nodes < _DHSCO_SEARCH_NODES) {
+  for (auto&& i_sr : m_searches) {
+    if (i_sr.m_af == a_sa->sa_family &&
+        i_sr.m_num_nodes < _DHSCO_SEARCH_NODES) {
       search_node_t* i_n;
-      i_n = insert_search_node(a_id, a_sa, a_sa_len, l_sr, 0, NULL, 0);
+      i_n = insert_search_node(a_id, a_sa, a_sa_len, &i_sr, 0, NULL, 0);
       if (i_n) {
-        search_send_get_peers(l_sr, i_n);
+        search_send_get_peers(&i_sr, i_n);
       }
     }
   }
@@ -2072,14 +1959,15 @@ int dhsco::split_bucket(bucket_t* a_b) {
       TRC_DEBUG("Couldn't insert node.");
       free(i_n);
       i_n = NULL;
-      return NTRNT_STATUS_OK;
+      continue;
     }
     if (i_b->m_count >= i_b->m_max_count) {
       l_split = i_b;
       if (!_in_bucket(m_myid, l_split)) {
+        // not our bucket -drop node
         free(i_n);
         i_n = NULL;
-        return 1;
+        continue;
       }
       node_t* insert = NULL;
       TRC_DEBUG("Splitting (recursive).");
@@ -2088,16 +1976,15 @@ int dhsco::split_bucket(bucket_t* a_b) {
         TRC_DEBUG("Couldn't split bucket.");
         free(i_n);
         i_n = NULL;
-        return NTRNT_STATUS_OK;
-      } else {
-        l_nodes = _append_nodes(l_nodes, insert);
+        continue;
       }
+      // re-insert displaced nodes; retry i_n on next pass
+      l_nodes = _append_nodes(l_nodes, insert);
     } else {
       i_n->m_next = i_b->m_nodes;
       i_b->m_nodes = i_n;
       ++(i_b->m_count);
       i_n = NULL;
-      return NTRNT_STATUS_OK;
     }
   }
   return NTRNT_STATUS_OK;
@@ -2153,9 +2040,9 @@ int32_t dhsco::split_bucket_helper(bucket_t* a_b, node_t** ao_nodes_return) {
   // -------------------------------------------------
   if (_in_bucket(m_myid, a_b)) {
     l_new->m_max_count = a_b->m_max_count;
-    a_b->m_max_count = MAX(a_b->m_max_count / 2, 8);
+    a_b->m_max_count = std::max(a_b->m_max_count / 2, 8);
   } else {
-    l_new->m_max_count = MAX(a_b->m_max_count / 2, 8);
+    l_new->m_max_count = std::max(a_b->m_max_count / 2, 8);
   }
   return NTRNT_STATUS_OK;
 }
@@ -2372,10 +2259,8 @@ dhsco::dhsco(int a_udp_fd, int a_udp6_fd, const uint8_t* a_id,
       m_dht_socket6(a_udp6_fd),
       m_buckets(nullptr),
       m_buckets6(nullptr),
-      m_storage(nullptr),
-      m_searches(nullptr),
-      m_num_storage(0),
-      m_num_searches(0),
+      m_storage(),
+      m_searches(),
       m_now(),
       m_bucket_grow_time(),
       m_bucket6_grow_time(),
@@ -2470,17 +2355,6 @@ dhsco::~dhsco(void) {
       free(n);
     }
     free(i_b);
-  }
-  while (m_storage) {
-    storage_t* st = m_storage;
-    m_storage = m_storage->m_next;
-    free(st->m_peers);
-    free(st);
-  }
-  while (m_searches) {
-    search_t* sr = m_searches;
-    m_searches = m_searches->m_next;
-    free(sr);
   }
 }
 //! ----------------------------------------------------------------------------
@@ -2755,12 +2629,12 @@ int32_t dhsco::periodic(const void* a_buf, size_t a_buf_len,
                    "Get_peers with no info_hash");
         break;
       }
-      storage_t* l_st = _find_storage(l_msg.m_info_hash, m_storage);
+      const peer_vector_t* l_st = _find_storage(l_msg.m_info_hash, m_storage);
       uint8_t l_token[_DHSCO_TOKEN_SIZE];
       _make_token(a_from, m_secret, l_token);
-      storage_t* l_storage = nullptr;
+      const peer_vector_t* l_storage = nullptr;
       int l_family = 0;
-      if (l_st && l_st->m_num_peers > 0) {
+      if (l_st && !l_st->empty()) {
         //TRC_DEBUG("Sending found%s peers.", a_from->sa_family == AF_INET6 ? " IPv6" : "");
         l_storage = l_st;
         l_family = a_from->sa_family;
@@ -2782,7 +2656,8 @@ int32_t dhsco::periodic(const void* a_buf, size_t a_buf_len,
                    "Announce_peer with no info_hash");
         break;
       }
-      if (!_token_match(l_msg.m_token, l_msg.m_token_len, a_from, m_secret)) {
+      if (!_token_match(l_msg.m_token, l_msg.m_token_len, a_from, m_secret,
+                        m_old_secret)) {
         TRC_WARN("Incorrect token for announce_peer.");
         send_error(a_from, a_from_len, l_msg.m_tid, l_msg.m_tid_len, 203,
                    "Announce_peer with wrong token");
@@ -2845,28 +2720,22 @@ dont_read:
   // search step
   // -------------------------------------------------
   if ((m_search_time > 0) && (m_now.tv_sec >= m_search_time)) {
-    search_t* l_sr;
-    l_sr = m_searches;
-    while (l_sr) {
-      if (!l_sr->m_done &&
-          l_sr->m_step_time + _DHSCO_SEARCH_RETRANSMIT / 2 + 1 <=
-              m_now.tv_sec) {
-        search_step(l_sr, a_cb, a_ctx);
+    for (auto&& i_sr : m_searches) {
+      if (!i_sr.m_done &&
+          i_sr.m_step_time + _DHSCO_SEARCH_RETRANSMIT / 2 + 1 <= m_now.tv_sec) {
+        search_step(&i_sr, a_cb, a_ctx);
       }
-      l_sr = l_sr->m_next;
     }
     m_search_time = 0;
-    l_sr = m_searches;
-    while (l_sr) {
-      if (!l_sr->m_done) {
+    for (auto&& i_sr : m_searches) {
+      if (!i_sr.m_done) {
         time_t l_tm;
-        l_tm = l_sr->m_step_time + _DHSCO_SEARCH_RETRANSMIT +
+        l_tm = i_sr.m_step_time + _DHSCO_SEARCH_RETRANSMIT +
                random() % _DHSCO_SEARCH_RETRANSMIT;
         if (m_search_time == 0 || m_search_time > l_tm) {
           m_search_time = l_tm;
         }
       }
-      l_sr = l_sr->m_next;
     }
   }
   // -------------------------------------------------
@@ -2942,21 +2811,18 @@ int dhsco::search(const uint8_t* a_id, int a_port, int a_af,
   // this code in private DHTs with very few nodes.
   // What's wrong with flooding?
   // -------------------------------------------------
-  storage_t* l_st = nullptr;
-  l_st = _find_storage(a_id, m_storage);
+  const peer_vector_t* l_st = _find_storage(a_id, m_storage);
   if (l_st && a_cb) {
     uint16_t l_swapped;
     uint8_t l_buf[18];
-    int i;
-    //TRC_DEBUG("Found local data (%d peers).", l_st->m_num_peers);
-    for (i = 0; i < l_st->m_num_peers; ++i) {
-      l_swapped = htons(l_st->m_peers[i].m_port);
-      if (l_st->m_peers[i].m_len == 4) {
-        memcpy(l_buf, l_st->m_peers[i].m_ip, 4);
+    for (auto&& i_p : *l_st) {
+      l_swapped = htons(i_p.m_port);
+      if (i_p.m_len == 4) {
+        memcpy(l_buf, i_p.m_ip, 4);
         memcpy(l_buf + 4, &l_swapped, 2);
         (*a_cb)(a_ctx, DHT_EVENT_VALUES, a_id, (void*)l_buf, 6);
-      } else if (l_st->m_peers[i].m_len == 16) {
-        memcpy(l_buf, l_st->m_peers[i].m_ip, 16);
+      } else if (i_p.m_len == 16) {
+        memcpy(l_buf, i_p.m_ip, 16);
         memcpy(l_buf + 16, &l_swapped, 2);
         (*a_cb)(a_ctx, DHT_EVENT_VALUES6, a_id, (void*)l_buf, 18);
       }
@@ -2965,12 +2831,12 @@ int dhsco::search(const uint8_t* a_id, int a_port, int a_af,
   // -------------------------------------------------
   // search for id
   // -------------------------------------------------
-  search_t* l_sr = m_searches;
-  while (l_sr) {
-    if ((l_sr->m_af == a_af) && (_id_cmp(l_sr->m_id, a_id) == 0)) {
+  search_t* l_sr = nullptr;
+  for (auto&& i_sr : m_searches) {
+    if ((i_sr.m_af == a_af) && (_id_cmp(i_sr.m_id, a_id) == 0)) {
+      l_sr = &i_sr;
       break;
     }
-    l_sr = l_sr->m_next;
   }
   l_sr_duplicate = l_sr && !l_sr->m_done;
   // -------------------------------------------------
@@ -3003,7 +2869,7 @@ int dhsco::search(const uint8_t* a_id, int a_port, int a_af,
   // else create new search
   // -------------------------------------------------
   else {
-    l_sr = _new_search(&m_searches, m_num_searches, m_now);
+    l_sr = new_search();
     if (l_sr == NULL) {
       errno = ENOSPC;
       return NTRNT_STATUS_ERROR;
@@ -3133,7 +2999,7 @@ static int _common_bits(const uint8_t* a_id1, const uint8_t* a_id2) {
 //! \param:   TODO
 //! ----------------------------------------------------------------------------
 static void _display_hex(const uint8_t* a_buf, uint32_t a_buf_len) {
-  for (uint32_t i_c = 0; i_c <= a_buf_len; ++i_c) {
+  for (uint32_t i_c = 0; i_c < a_buf_len; ++i_c) {
     NDBG_OUTPUT("%02x", a_buf[i_c]);
   }
 }
@@ -3258,15 +3124,15 @@ void dhsco::display(void) {
   // -------------------------------------------------
   // searches
   // -------------------------------------------------
-  search_t* i_sr = m_searches;
-  while (i_sr) {
+  for (auto&& i_sr_ref : m_searches) {
+    const search_t* i_sr = &i_sr_ref;
     NDBG_OUTPUT("Search%s id ", i_sr->m_af == AF_INET6 ? " (IPv6)" : "");
     // shorten display output 20 -> 4
     _display_hex(i_sr->m_id, 4);
     NDBG_OUTPUT(" age %d%s\n", (int)(m_now.tv_sec - i_sr->m_step_time),
                 i_sr->m_done ? " (done)" : "");
     for (int i = 0; i < i_sr->m_num_nodes; ++i) {
-      search_node_t* i_n = &i_sr->m_nodes[i];
+      const search_node_t* i_n = &i_sr->m_nodes[i];
       NDBG_OUTPUT("Node %d id ", i);
       // shorten display output 20 -> 4
       _display_hex(i_n->m_id, 4);
@@ -3285,33 +3151,31 @@ void dhsco::display(void) {
       NDBG_OUTPUT("%s%s.\n", _find_node(i_n->m_id, l_buckets) ? " (known)" : "",
                   i_n->m_replied ? " (replied)" : "");
     }
-    i_sr = i_sr->m_next;
   }
   NDBG_OUTPUT("\n");
   // -------------------------------------------------
   // storage
   // -------------------------------------------------
-  storage_t* i_st = m_storage;
-  while (i_st) {
+  for (auto&& i_st : m_storage) {
+    const peer_vector_t& l_peers = i_st.second;
     NDBG_OUTPUT("Storage ");
     // shorten display output 20 -> 4
-    _display_hex(i_st->m_id, 4);
-    NDBG_OUTPUT(" %d/%d nodes:", i_st->m_num_peers, i_st->m_max_peers);
-    for (int i = 0; i < i_st->m_num_peers; ++i) {
+    _display_hex(i_st.first.data(), 4);
+    NDBG_OUTPUT(" %d/%d nodes:", (int)l_peers.size(), (int)l_peers.capacity());
+    for (auto&& i_p : l_peers) {
       char l_buf[100];
-      if (i_st->m_peers[i].m_len == 4) {
-        inet_ntop(AF_INET, i_st->m_peers[i].m_ip, l_buf, 100);
-      } else if (i_st->m_peers[i].m_len == 16) {
+      if (i_p.m_len == 4) {
+        inet_ntop(AF_INET, i_p.m_ip, l_buf, 100);
+      } else if (i_p.m_len == 16) {
         l_buf[0] = '[';
-        inet_ntop(AF_INET6, i_st->m_peers[i].m_ip, l_buf + 1, 98);
+        inet_ntop(AF_INET6, i_p.m_ip, l_buf + 1, 98);
         strcat(l_buf, "]");
       } else {
         strcpy(l_buf, "???");
       }
-      NDBG_OUTPUT(" %40s:%u (%ld)", l_buf, i_st->m_peers[i].m_port,
-                  (long)(m_now.tv_sec - i_st->m_peers[i].m_time));
+      NDBG_OUTPUT(" %40s:%u (%ld)", l_buf, i_p.m_port,
+                  (long)(m_now.tv_sec - i_p.m_time));
     }
-    i_st = i_st->m_next;
   }
   NDBG_OUTPUT("\n");
 }
@@ -3321,149 +3185,130 @@ void dhsco::display(void) {
 //! ****************************************************************************
 //! ----------------------------------------------------------------------------
 //! ----------------------------------------------------------------------------
-//! \details: TODO
-//! \return:  TODO
-//! \param:   TODO
+//! \details: parse json array of "ip:port" strings into bootstrap queue
+//! \return:  NTRNT_STATUS_OK on success, NTRNT_STATUS_ERROR on error
+//! \param:   a_val: json value (must be array of strings)
+//! \param:   ao_q:  queue to append to
+//! ----------------------------------------------------------------------------
+static int32_t _load_nodes(const rapidjson::Value& a_val, sas_queue_t& ao_q) {
+  if (!a_val.IsArray()) {
+    TRC_ERROR("Json data not array: type: %d\n", a_val.GetType());
+    return NTRNT_STATUS_ERROR;
+  }
+  for (rapidjson::SizeType i_r = 0; i_r < a_val.Size(); ++i_r) {
+    if (!a_val[i_r].IsString()) {
+      TRC_ERROR("Json data not string: type: %d\n", a_val[i_r].GetType());
+      return NTRNT_STATUS_ERROR;
+    }
+    sas_t l_sas;
+    int32_t l_s = str_to_sas(
+        std::string(a_val[i_r].GetString(), a_val[i_r].GetStringLength()),
+        l_sas);
+    if (l_s != NTRNT_STATUS_OK) {
+      return NTRNT_STATUS_ERROR;
+    }
+    ao_q.push(l_sas);
+  }
+  return NTRNT_STATUS_OK;
+}
+//! ----------------------------------------------------------------------------
+//! \details: load state (id + bootstrap nodes) from json file
+//! \return:  NTRNT_STATUS_OK on success, NTRNT_STATUS_ERROR on error
+//! \param:   a_file: path
 //! ----------------------------------------------------------------------------
 int32_t dhsco::load(const std::string& a_file) {
   // -------------------------------------------------
   // read
   // -------------------------------------------------
-  char* l_buf = nullptr;
+  char* l_raw = nullptr;
   size_t l_buf_len = 0;
   int32_t l_s;
-  l_s = read_file(a_file.c_str(), &l_buf, &l_buf_len);
+  l_s = read_file(a_file.c_str(), &l_raw, &l_buf_len);
+  std::unique_ptr<char, void (*)(void*)> l_buf(l_raw, free);
   if (l_s != NTRNT_STATUS_OK) {
     return NTRNT_STATUS_ERROR;
   }
   // -------------------------------------------------
   // Parse
-  // NOTE: rapidjson assert's on errors -interestingly
   // -------------------------------------------------
   rapidjson::Document l_doc;
-  l_doc.Parse(l_buf, l_buf_len);
-#define CHECK_OBJ(_d)                                              \
-  do {                                                             \
-    if (!_d.IsObject()) {                                          \
-      TRC_ERROR("Json data not object: type: %d\n", _d.GetType()); \
-      return NTRNT_STATUS_ERROR;                                   \
-    }                                                              \
-  } while (0)
-#define CHECK_ARR(_d)                                             \
-  do {                                                            \
-    if (!_d.IsArray()) {                                          \
-      TRC_ERROR("Json data not array: type: %d\n", _d.GetType()); \
-      return NTRNT_STATUS_ERROR;                                  \
-    }                                                             \
-  } while (0)
-#define CHECK_STR(_d)                                              \
-  do {                                                             \
-    if (!_d.IsString()) {                                          \
-      TRC_ERROR("Json data not string: type: %d\n", _d.GetType()); \
-      return NTRNT_STATUS_ERROR;                                   \
-    }                                                              \
-  } while (0)
-#define IF_MEM(_m, _str)                        \
-  else if ((strncmp(_m->name.GetString(), _str, \
-                    _m->name.GetStringLength())) == 0)
-  CHECK_OBJ(l_doc);
+  l_doc.Parse(l_buf.get(), l_buf_len);
+  if (l_doc.HasParseError() || !l_doc.IsObject()) {
+    TRC_ERROR("Json data not object: type: %d\n", l_doc.GetType());
+    return NTRNT_STATUS_ERROR;
+  }
   // -------------------------------------------------
   // Iterate over objects...
   // -------------------------------------------------
   for (rapidjson::Value::ConstMemberIterator i_m = l_doc.MemberBegin();
        i_m != l_doc.MemberEnd(); ++i_m) {
-    if (0) {}
+    const std::string l_name(i_m->name.GetString(),
+                             i_m->name.GetStringLength());
     // -----------------------------------------
     // id
     // -----------------------------------------
-    IF_MEM(i_m, "id") {
+    if (l_name == "id") {
       if (!i_m->value.IsString()) {
-        if (l_buf) {
-          free(l_buf);
-          l_buf = nullptr;
-        }
         return NTRNT_STATUS_ERROR;
       }
-      std::string l_hex_id;
-      size_t l_bin_len;
-      l_hex_id = i_m->value.GetString();
-      hex2bin(m_myid, l_bin_len, l_hex_id.c_str(), l_hex_id.length());
-    }
-    // -----------------------------------------
-    // nodes
-    // -----------------------------------------
-    IF_MEM(i_m, "nodes") {
-      if (!i_m->value.IsArray()) {
-        if (l_buf) {
-          free(l_buf);
-          l_buf = nullptr;
-        }
+      const std::string l_hex_id(i_m->value.GetString(),
+                                 i_m->value.GetStringLength());
+      if (l_hex_id.length() != 2 * sizeof(m_myid)) {
         return NTRNT_STATUS_ERROR;
       }
-      for (rapidjson::SizeType i_r = 0; i_r < i_m->value.Size(); ++i_r) {
-        if (!i_m->value[i_r].IsString()) {
-          if (l_buf) {
-            free(l_buf);
-            l_buf = nullptr;
-          }
-          return NTRNT_STATUS_ERROR;
-        }
-        std::string l_val = i_m->value[i_r].GetString();
-        sas_t l_sas;
-        l_s = str_to_sas(l_val, l_sas);
-        if (l_s != NTRNT_STATUS_OK) {
-          if (l_buf) {
-            free(l_buf);
-            l_buf = nullptr;
-          }
-          return NTRNT_STATUS_ERROR;
-        }
-        m_bootstrap_nodes.push(l_sas);
+      size_t l_bin_len = 0;
+      l_s = hex2bin(m_myid, l_bin_len, l_hex_id.c_str(), l_hex_id.length());
+      if (l_s != NTRNT_STATUS_OK) {
+        return NTRNT_STATUS_ERROR;
       }
     }
     // -----------------------------------------
-    // nodes6
+    // nodes/nodes6
     // -----------------------------------------
-    IF_MEM(i_m, "nodes6") {
-      if (!i_m->value.IsArray()) {
-        if (l_buf) {
-          free(l_buf);
-          l_buf = nullptr;
-        }
+    else if ((l_name == "nodes") || (l_name == "nodes6")) {
+      l_s = _load_nodes(i_m->value, m_bootstrap_nodes);
+      if (l_s != NTRNT_STATUS_OK) {
         return NTRNT_STATUS_ERROR;
       }
-      for (rapidjson::SizeType i_r = 0; i_r < i_m->value.Size(); ++i_r) {
-        if (!i_m->value[i_r].IsString()) {
-          if (l_buf) {
-            free(l_buf);
-            l_buf = nullptr;
-          }
-          return NTRNT_STATUS_ERROR;
-        }
-        std::string l_val = i_m->value[i_r].GetString();
-        sas_t l_sas;
-        l_s = str_to_sas(l_val, l_sas);
-        if (l_s != NTRNT_STATUS_OK) {
-          if (l_buf) {
-            free(l_buf);
-            l_buf = nullptr;
-          }
-          return NTRNT_STATUS_ERROR;
-        }
-        m_bootstrap_nodes.push(l_sas);
-      }
     }
-  }
-  if (l_buf) {
-    free(l_buf);
-    l_buf = nullptr;
   }
   return NTRNT_STATUS_OK;
 }
 //! ----------------------------------------------------------------------------
-//! \details: TODO
-//! \return:  TODO
+//! \details: write good nodes of bucket list as json array.
+//!           For restoring to work w/o discarding too many nodes, list must
+//!           start w/ contents of "my" bucket.
+//! \return:  none
 //! \param:   TODO
+//! ----------------------------------------------------------------------------
+static void _save_nodes(rapidjson::Writer<rapidjson::StringBuffer>& a_writer,
+                        bucket_t* a_buckets, const uint8_t* a_myid,
+                        struct timeval& a_now) {
+  a_writer.StartArray();
+  bucket_t* l_mine = _find_bucket(a_myid, a_buckets);
+  if (l_mine) {
+    for (node_t* i_n = l_mine->m_nodes; i_n; i_n = i_n->m_next) {
+      if (_node_good(i_n, a_now)) {
+        a_writer.String(sas_to_str(i_n->m_ss).c_str());
+      }
+    }
+    for (bucket_t* i_b = a_buckets; i_b; i_b = i_b->m_next) {
+      if (_in_bucket(a_myid, i_b)) {
+        continue;
+      }
+      for (node_t* i_n = i_b->m_nodes; i_n; i_n = i_n->m_next) {
+        if (_node_good(i_n, a_now)) {
+          a_writer.String(sas_to_str(i_n->m_ss).c_str());
+        }
+      }
+    }
+  }
+  a_writer.EndArray();
+}
+//! ----------------------------------------------------------------------------
+//! \details: save state (id + good nodes) to json file
+//! \return:  NTRNT_STATUS_OK on success, NTRNT_STATUS_ERROR on error
+//! \param:   a_file: path
 //! ----------------------------------------------------------------------------
 int32_t dhsco::save(const std::string& a_file) {
   // -------------------------------------------------
@@ -3484,83 +3329,12 @@ int32_t dhsco::save(const std::string& a_file) {
   l_writer.Key("id");
   l_writer.String(l_id.c_str());
   // -------------------------------------------------
-  // buckets
-  // -------------------------------------------------
-  bucket_t* i_b = nullptr;
-  node_t* i_n = nullptr;
-  // -------------------------------------------------
-  // ipv4/"nodes"
+  // ipv4/"nodes" + ipv6/"nodes6"
   // -------------------------------------------------
   l_writer.Key("nodes");
-  l_writer.StartArray();
-  // -------------------------------------------------
-  // for restoring to work w/o discarding too many
-  // nodes, list must start w/ contents of "my" bucket
-  // -------------------------------------------------
-  i_b = _find_bucket(m_myid, m_buckets);
-  if (i_b == NULL) {
-    goto gather_ipv6;
-  }
-  i_n = i_b->m_nodes;
-  while (i_n) {
-    if (_node_good(i_n, m_now)) {
-      l_writer.String(sas_to_str(i_n->m_ss).c_str());
-    }
-    i_n = i_n->m_next;
-  }
-  i_b = m_buckets;
-  while (i_b) {
-    if (!_in_bucket(m_myid, i_b)) {
-      i_n = i_b->m_nodes;
-      while (i_n) {
-        if (_node_good(i_n, m_now)) {
-          l_writer.String(sas_to_str(i_n->m_ss).c_str());
-        }
-        i_n = i_n->m_next;
-      }
-    }
-    i_b = i_b->m_next;
-  }
-gather_ipv6:
-  l_writer.EndArray();
-  // -------------------------------------------------
-  // ipv6/"nodes6"
-  // -------------------------------------------------
+  _save_nodes(l_writer, m_buckets, m_myid, m_now);
   l_writer.Key("nodes6");
-  l_writer.StartArray();
-  // -------------------------------------------------
-  // for restoring to work w/o discarding too many
-  // nodes, list must start w/ contents of "my" bucket
-  // -------------------------------------------------
-  i_b = _find_bucket(m_myid, m_buckets6);
-  if (i_b == NULL) {
-    goto done;
-  }
-  i_n = i_b->m_nodes;
-  while (i_n) {
-    if (_node_good(i_n, m_now)) {
-      l_writer.String(sas_to_str(i_n->m_ss).c_str());
-    }
-    i_n = i_n->m_next;
-  }
-  i_b = m_buckets6;
-  while (i_b) {
-    if (!_in_bucket(m_myid, i_b)) {
-      i_n = i_b->m_nodes;
-      while (i_n) {
-        if (_node_good(i_n, m_now)) {
-          l_writer.String(sas_to_str(i_n->m_ss).c_str());
-        }
-        i_n = i_n->m_next;
-      }
-    }
-    i_b = i_b->m_next;
-  }
-done:
-  l_writer.EndArray();
-  // -------------------------------------------------
-  // finish
-  // -------------------------------------------------
+  _save_nodes(l_writer, m_buckets6, m_myid, m_now);
   l_writer.EndObject();
   // -------------------------------------------------
   // write to file

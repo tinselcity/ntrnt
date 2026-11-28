@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <string.h>
 #include <string>
+#include "core/rqst_window.h"
 #include "ntrnt/ntrnt.h"
 #include "support/btfield.h"
 #include "support/nbq.h"
@@ -277,6 +278,8 @@ class peer {
   state_t m_state;
   error_t m_error;
   size_t m_num_block_rqst_inflight;
+  // request pipeline sizing from measured rate
+  rqst_window m_rqst_window;
   sockaddr_storage m_sas;
   std::string m_host;
   nbq m_in_q;
@@ -352,6 +355,7 @@ class peer {
   // -------------------------------------------------
   friend peer_mgr;
   friend pickr;
+  friend struct pickr_test_access;
 };
 //! ----------------------------------------------------------------------------
 //! prototypes

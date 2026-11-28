@@ -50,5 +50,6 @@ add_library(ntrnt_compiled_catch SHARED ${CMAKE_SOURCE_DIR}/ext/catch/catch.hpp 
 # ------------------------------------------------------------------------------
 add_subdirectory(bencode)
 add_subdirectory(core)
+add_subdirectory(dht)
 add_subdirectory(dns)
 add_subdirectory(support)

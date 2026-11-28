@@ -565,13 +565,15 @@ int32_t pickr::peer_request_more(peer& a_peer) {
 int32_t pickr::get_block_rqsts(block_rqst_vec_t& ao_vec, peer& a_peer,
                                const btfield& a_btfield) {
   // -------------------------------------------------
-  // get inflight count
+  // pipeline depth from peer's measured rate (capped by
+  // peer's advertised reqq) -slow peers hold few blocks
   // -------------------------------------------------
-  uint32_t l_max_reqq = (uint32_t)a_peer.get_ltep_reqq();
-  uint32_t l_max = l_max_reqq - a_peer.m_num_block_rqst_inflight;
-  if (!l_max) {
+  uint32_t l_target = a_peer.m_rqst_window.target(a_peer.get_ltep_reqq());
+  if (a_peer.m_num_block_rqst_inflight >= l_target) {
+    // at/over target (eg peer lowered reqq) -nothing to add
     return NTRNT_STATUS_OK;
   }
+  uint32_t l_max = l_target - (uint32_t)a_peer.m_num_block_rqst_inflight;
   // -------------------------------------------------
   // - find list of candidate pieces from intersection
   //   of torrent need and peer have (vector)
@@ -833,20 +835,20 @@ int32_t pickr::recv_piece(peer* a_peer, nbq& a_q, uint32_t a_idx,
   }
   // -------------------------------------------------
   // br tracking
+  // only count against peer's inflight if this was
+  // its outstanding request. Late blocks (request
+  // expired, or cleared by a choke) were already
+  // uncounted when the request was dropped.
   // -------------------------------------------------
   auto i_br = m_block_rqst_map.find(l_key);
-  if (i_br != m_block_rqst_map.end()) {
-    // -----------------------------------------
-    // find block rqst to be removed
-    // -----------------------------------------
-    block_rqst_t& l_br = i_br->second;
-    if (l_br.m_ctx == (void*)a_peer) {
-      m_block_rqst_map.erase(i_br);
+  if ((i_br != m_block_rqst_map.end()) &&
+      (i_br->second.m_ctx == (void*)a_peer)) {
+    m_block_rqst_map.erase(i_br);
+    if (a_peer->m_num_block_rqst_inflight > 0) {
+      --(a_peer->m_num_block_rqst_inflight);
     }
   }
-  if (a_peer->m_num_block_rqst_inflight > 0) {
-    --(a_peer->m_num_block_rqst_inflight);
-  }
+  a_peer->m_rqst_window.on_block();
   // -------------------------------------------------
   // if inflight < low water -request more
   // -------------------------------------------------

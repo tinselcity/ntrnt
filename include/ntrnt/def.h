@@ -40,6 +40,17 @@
 #define NTRNT_SESSION_PEER_MAX_INFLIGHT 512
 #define NTRNT_SESSION_PEER_INFLIGHT_LOW_WATER 32
 #define NTRNT_SESSION_PEER_INFLIGHT_EXPIRES_MS 60000
+// ---------------------------------------------------------
+// per-peer request pipeline sizing (see core/rqst_window.h)
+// ---------------------------------------------------------
+// seconds of data (at peer's measured rate) to keep requested
+#define NTRNT_SESSION_RQST_WINDOW_S 3
+// pipeline floor -lets a slow peer still show it can go faster
+#define NTRNT_SESSION_RQST_MIN 4
+// starting pipeline before rate is known (+1 per block received)
+#define NTRNT_SESSION_RQST_INITIAL 16
+// smoothing factor for rate average (higher == faster to shrink)
+#define NTRNT_SESSION_RQST_RATE_ALPHA 0.3
 #define NTRNT_SESSION_PEER_MAX_IDLE_S 150
 #define NTRNT_SESSION_PEER_KEEPALIVE_S 90
 #define NTRNT_SESSION_PEER_RECONNECT_BACKOFF_S 30
