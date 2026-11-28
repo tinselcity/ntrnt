@@ -111,20 +111,28 @@ int32_t upnp::init(void) {
   // -------------------------------------------------
   int32_t l_s;
   TRC_DEBUG(": UPNP_GetValidIGD: ...");
+  // miniupnpc 2.2.8 (API 18) added WAN address out params
+#if (MINIUPNPC_API_VERSION >= 18)
   char l_wanaddr[64];
   l_s = UPNP_GetValidIGD(l_dev, &m_urls, &m_datas, m_lan_addr,
                          sizeof(m_lan_addr), l_wanaddr, sizeof(l_wanaddr));
+#else
+  l_s = UPNP_GetValidIGD(l_dev, &m_urls, &m_datas, m_lan_addr,
+                         sizeof(m_lan_addr));
+#endif
+  freeUPNPDevlist(l_dev);
+  l_dev = nullptr;
   if (l_s != UPNP_IGD_VALID_CONNECTED) {
     TRC_ERROR("performing UPNP_GetValidIGD. Reason[%d]: %s", errno,
               strerror(errno));
     TRC_ERROR(
         "If your router supports UPnP, please make sure UPnP is enabled.");
-    freeUPNPDevlist(l_dev);
+    // no usable gateway -don't query it below (m_urls freed in dtor)
+    return NTRNT_STATUS_ERROR;
   }
   TRC_DEBUG(": UPNP_GetValidIGD: done...");
   TRC_DEBUG(": Found Internet Gateway Device: %s", m_urls.controlURL);
   TRC_DEBUG(": Local Address:                 %s", m_lan_addr);
-  freeUPNPDevlist(l_dev);
   // -------------------------------------------------
   // status info
   // -------------------------------------------------
