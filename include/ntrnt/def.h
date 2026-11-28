@@ -51,6 +51,8 @@
 #define NTRNT_SESSION_RQST_INITIAL 16
 // smoothing factor for rate average (higher == faster to shrink)
 #define NTRNT_SESSION_RQST_RATE_ALPHA 0.3
+// endgame: max peers asked for the same block at once
+#define NTRNT_SESSION_ENDGAME_MAX_RQSTRS 2
 #define NTRNT_SESSION_PEER_MAX_IDLE_S 150
 #define NTRNT_SESSION_PEER_KEEPALIVE_S 90
 #define NTRNT_SESSION_PEER_RECONNECT_BACKOFF_S 30
